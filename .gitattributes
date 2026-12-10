@@ -1,0 +1,11 @@
+# Normalise text to LF in the repository, regardless of the Windows checkout.
+* text=auto eol=lf
+
+# Scripts that may be opened in Windows tooling keep CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binaries, should any ever be tracked deliberately.
+*.png binary
+*.ico binary
