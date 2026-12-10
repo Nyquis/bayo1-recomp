@@ -59,12 +59,20 @@ indirect call to `0x00000000` reached from `0x00C576E0`.
 
 ## Phase 2 - first frame
 
-- `IDirect3D9Ex` and `IDirect3DDevice9` as a marshalling layer in front of the
-  system's 64-bit `d3d9.dll`.
-- `ID3DX*` objects the game uses, in front of the system's 64-bit
-  `d3dx9_43.dll`, including `D3DXCompileShader`.
+- `IDirect3D9Ex` and `IDirect3DDevice9` as a marshalling layer in front of
+  **DXVK's `d3d9.dll`**, which backs them with Vulkan 1.3. One device
+  implementation, and it is Vulkan from the start: Windows and Linux, with the
+  best-tested D3D9 semantics available instead of a renderer of our own.
+- `ID3DX*` objects the game uses (`ID3DXEffect`, `ID3DXEffectPool`,
+  `ID3DXBuffer`, `ID3DXConstantTable`), including `D3DXCompileShader`.
+- A host window for DXVK to present into, fed by the guest's `USER32` calls.
 
 **Pass:** the title screen renders at 720p for at least one full second.
+
+Why not forward to Microsoft's `d3d9.dll` first: the marshalling is the same
+work either way, and Microsoft's runtime would make the project Windows-only
+and put HDR, Reflex and upscalers permanently out of reach. DXVK is
+zlib/libpng, loaded as a separate DLL, so it combines with GPL-3.0 cleanly.
 
 ## Phase 3 - playable
 
@@ -78,8 +86,10 @@ indirect call to `0x00000000` reached from `0x00C576E0`.
 
 ## Phase 4 - modern
 
-- Native renderer replacing the forwarding shim (D3D9 bytecode to SPIR-V via
-  `vkd3d-shader`).
+- Our own present and upscale layer in front of the DXVK-backed device: HDR
+  output, DLSS/FSR/XeSS, Reflex, arbitrary aspect ratio at the swapchain.
+- A fully native renderer only if a feature cannot be expressed through DXVK;
+  the marshalling layer is the part we own either way.
 - In-game F1 overlay: display, graphics, upscaling, audio, controls.
 - Native HDR, DLSS/FSR/XeSS, arbitrary aspect ratio, HUD layout.
 - `recomplauncher.json`, `--prepare`/`--play`, achievements.

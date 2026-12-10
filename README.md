@@ -45,7 +45,7 @@ SteamStub packing, 10.07 MB of `.text`):
 
 | Surface | Imports | Consequence |
 |---|---|---|
-| `d3d9.dll` | 1 (`Direct3DCreate9Ex`) + 2 `D3DPERF_*` | rendering is entirely `IDirect3D9Ex`/`IDirect3DDevice9` COM vtables |
+| `d3d9.dll` | 1 (`Direct3DCreate9Ex`) + 2 `D3DPERF_*` | rendering is entirely `IDirect3D9Ex`/`IDirect3DDevice9` COM vtables, marshalled onto DXVK's Vulkan-backed `d3d9` |
 | `d3dx9_43.dll` | 28, incl. `D3DXCompileShader` | HLSL is compiled at run time; the runtime must supply a real compiler |
 | audio | none in the import table | CRI NcVoice loads `XAudio2_7.DLL` dynamically (string present in the image) |
 | `steam_api.dll` | 11 | replaceable with a stub |

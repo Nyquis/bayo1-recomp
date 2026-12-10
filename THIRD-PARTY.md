@@ -5,13 +5,15 @@
 | Component | Licence | Form |
 |---|---|---|
 | [XRC](https://github.com/ps4star/XRC) | Unlicense | translator; obtained separately and pinned, not committed as source |
+| [DXVK](https://github.com/doitsujin/dxvk) | **zlib/libpng** | Phase 2 onward: loaded as a 64-bit `d3d9.dll` and driven through our `IDirect3D9Ex`/`IDirect3DDevice9` marshalling. Not linked, not vendored; the user supplies the build |
 | LLVM-MinGW / Clang | Apache-2.0 with LLVM exceptions | build toolchain, installed by the user |
 | FFmpeg | LGPL-2.1+ | Phase 3 movie playback, user-provided |
 
 ## Provided by the host, never redistributed
 
-`d3d9.dll`, `d3dx9_43.dll`, `xaudio2_7.dll` are loaded from the user's own
-Windows installation at run time.
+`d3dx9_43.dll` and `xaudio2_7.dll` are loaded from the user's own Windows
+installation at run time. `d3d9.dll` is DXVK's, not Microsoft's, from Phase 2
+onward (see above).
 
 ## Reference only
 

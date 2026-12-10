@@ -11,7 +11,8 @@ with GPL-3.0 code without conflict.
 |---|---|---|
 | [XRC](https://github.com/ps4star/XRC) | Unlicense | the x86-to-C translator; vendored or pinned, never modified silently |
 | [WhiteRecomp](https://github.com/ps4star/WhiteRecomp) | **none declared** | design reference only. No code, filenames or assets copied |
-| System `d3d9.dll`, `d3dx9_43.dll`, `xaudio2_7.dll` | Microsoft redistributables | linked at run time from the user's own Windows, never redistributed |
+| [DXVK](https://github.com/doitsujin/dxvk) | zlib/libpng | Phase 2 onward: the Vulkan-backed D3D9 the runtime marshals onto. Loaded as a DLL, never vendored; zlib combines with GPL-3.0 |
+| System `d3dx9_43.dll`, `xaudio2_7.dll` | Microsoft redistributables | loaded at run time from the user's own Windows, never redistributed |
 
 WhiteRecomp has no `LICENSE` file and GitHub reports no recognised licence.
 Absent a licence, the default is all rights reserved: reading its README for the
