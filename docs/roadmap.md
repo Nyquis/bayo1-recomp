@@ -1,0 +1,74 @@
+# Roadmap
+
+Each phase has pass criteria that are observed, not inferred. Status is updated
+only when the criteria are met.
+
+| Phase | Goal | Status |
+|---|---|---|
+| 0 | Feasibility: function map, XRC coverage, import ownership | not started |
+| 1 | Boot: runtime skeleton, whole executable translated and linked | not started |
+| 2 | First frame: D3D9Ex + D3DX forwarding shim | not started |
+| 3 | Playable: input, audio, saves, movies, frame pacing | not started |
+| 4 | Modern: native renderer, F1 menu, HDR, upscalers, ultrawide | not started |
+| 5 | Timing: frame-rate decoupling, higher refresh rates | not started |
+
+## Phase 0 - feasibility
+
+- Ghidra function map covering the whole `.text` range.
+- `xrc --report coverage.tsv` on the unmodified executable.
+- An owner for every module in `docs/imports.md`.
+- The audio path confirmed (CRI NcVoice to XAudio2_7).
+
+**Pass:** >=98% function coverage; every import owned; audio path named.
+
+## Phase 1 - boot
+
+- Runtime: guest memory, dispatcher, threads, the Win32 surface the CRT and
+  startup need.
+- All functions translate, compile and link into a single executable.
+- Execution reaches the game's entry point and its own `WinMain` equivalent.
+
+**Pass:** the process starts, creates a window, and the boot trace reaches the
+point where it would create the Direct3D device.
+
+## Phase 2 - first frame
+
+- `IDirect3D9Ex` and `IDirect3DDevice9` as a marshalling layer in front of the
+  system's 64-bit `d3d9.dll`.
+- `ID3DX*` objects the game uses, in front of the system's 64-bit
+  `d3dx9_43.dll`, including `D3DXCompileShader`.
+
+**Pass:** the title screen renders at 720p for at least one full second.
+
+## Phase 3 - playable
+
+- Input: XInput and DirectInput.
+- Audio: the dynamic XAudio2 path.
+- Saves: the game's own save format, in a writable directory.
+- Movies: `.sfd` playback (FFmpeg).
+- Frame pacing.
+
+**Pass:** one chapter playable start to finish with sound.
+
+## Phase 4 - modern
+
+- Native renderer replacing the forwarding shim (D3D9 bytecode to SPIR-V via
+  `vkd3d-shader`).
+- In-game F1 overlay: display, graphics, upscaling, audio, controls.
+- Native HDR, DLSS/FSR/XeSS, arbitrary aspect ratio, HUD layout.
+- `recomplauncher.json`, `--prepare`/`--play`, achievements.
+
+**Pass:** every row in the overlay works and is documented; RecompLauncher
+builds and launches the result.
+
+## Phase 5 - timing
+
+- Decouple game logic from the 60 Hz tick.
+- Raise the internal frame rate without accelerating game speed: attacks,
+  buffering, QTEs, menus, hitboxes, timers.
+- Port the specific fixes the third-party FPS mod enumerated as its changelog
+  (mash prompts, Crow Within, HUD animations, 360 spin camera, lava bridge,
+  Prologue timers) as C overrides.
+
+**Pass:** 120 and 240 fps hold game speed, with attack buffering and QTEs
+verified in game.

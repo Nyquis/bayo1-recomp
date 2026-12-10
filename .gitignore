@@ -1,0 +1,36 @@
+# Build and translation output: everything here is regenerated locally from
+# the user's own executable, and never committed.
+work/
+gen/
+build/
+out/
+cache/
+logs/
+
+# Game-derived or third-party binaries.
+*.exe
+*.dll
+*.lib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.map
+
+# Game assets, if anyone copies an install next to the sources.
+*.cpk
+*.awb
+*.acb
+*.sfd
+*.sdx
+*.bdx
+*.ssl
+*.dat
+
+# Editor and platform noise.
+.vs/
+.vscode/
+.idea/
+*.user
+Thumbs.db
+desktop.ini
