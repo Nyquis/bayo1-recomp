@@ -30,33 +30,29 @@ runtime: a call to 00000000: no function there (return 00c6eafa)
 
 ## The current blocker
 
-`0x05A57944` (in `.data`) is used as a COM-style object (`[obj] -> vtable ->
-[+0x10]`) and its vtable pointer is zero. Verified facts:
+Execution reaches `WinMain` (`0x0049E870`) and the CRT's initialisers now run
+(`_initterm(0x00d9d6b8, 0x00d9d6c8)`: 3 entries). It then dies on
 
-- **The CRT's initialiser lists are genuinely empty in this binary.** The
-  startup calls `_initterm(0x00d9c760, 0x00d9d6b4)` and
-  `_initterm_e(0x00d9d6b8, 0x00d9d6c8)`, and both ranges are inside `.data`'s
-  *uninitialised* tail: the section is 82 MB virtual but only 1 MB on disk, and
-  `0xd9c760` is past the file-backed part. So zero entries is correct
-  behaviour, not a mapping bug, and this game has no C++ static initialisers.
-- Therefore every global object is constructed by **game code**, on a path
-  this run has not taken.
-- No instruction stores to `0x05A57944` by absolute address (byte scan for
-  `c7 05`/`a3`/`89 0d` found none); the 20 references are `push imm` and
-  `mov ecx, imm` followed by virtual calls through `0x00C58070` /
-  `0x00C57FF0` / `0x00C6EAF0`. The constructor must write the vtable through a
-  register.
+```
+a call to 004427a8: no function there (esp 00efff54, return 050a57d0)
+```
 
-Next probes, in order:
+`0x004427A8` is the **epilogue** of the function that ends at `0x004427AA`
+(`pop esi; pop ebx; ret`) and appears **nowhere in the image as a value**
+(0 references). So it is a *computed* target: a bad function pointer or a
+partially-written object, not a missing translation. Adding it to the function
+map splits a real function and makes things worse — tried, reverted.
 
-1. Find the callers of `0x0049D700` (direct `call` scan) and walk the startup
-   order back from there.
-2. Find where the vtable itself lives: the class's vtable is a `.rdata` table
-   whose slot `+0x10` is called; locating it names the class, and the
-   compiler's constructor for it is then findable by its `mov [reg], vtable`
-   store.
-3. Keep `GetProcAddress` / `LoadLibraryA` in mind: a registration step that
-   silently returned 0 would look exactly like this.
+Next, in order:
+
+1. Log the three initialiser addresses before calling each, so the crashing
+   constructor is named rather than inferred from dispatch index 199.
+2. The object printed on failure (`0x050A6698`) has a null vtable; find who
+   should write it, now that `.data` is mapped at the correct address.
+3. `0x00442740 + 0x68 = 0x004427A8` — the target looks like a vtable slot
+   indexed off a *code* address, which suggests something stored a function
+   pointer where an object pointer belongs.
+4. Keep `GetProcAddress` / `LoadLibraryA` in mind: both still return 0.
 
 ## Commands
 
