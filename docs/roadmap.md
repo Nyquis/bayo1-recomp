@@ -44,6 +44,13 @@ point where it would create the Direct3D device.
 Linking is the open item: see the toolchain note in
 [feasibility.md](feasibility.md).
 
+**Progress (2026-12-10, runtime):** `runtime/rt.c` links and runs. It reserves
+the 4 GB guest block at `0x7FFF0000`, maps the four sections, binds all 453
+import slots to named guest addresses, and calls the entry at `0x00D78239`.
+Execution reaches the CRT's first import and stops by name:
+`KERNEL32.dll!GetSystemTimeAsFileTime`. That is the intended loop from here —
+implement imports until the next named stop.
+
 ## Phase 2 - first frame
 
 - `IDirect3D9Ex` and `IDirect3DDevice9` as a marshalling layer in front of the

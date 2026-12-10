@@ -38,7 +38,6 @@ reports "Skipped patch" for every file. The script re-roots them with
 `--directory`.
 
 ## Function map
-
 ```shell
 analyzeHeadless work/ghidra-projects Bayonetta -import work/Bayonetta.exe \
   -scriptPath tools/ghidra -postScript ExportFunctionMap.java work/ghidra/function_map.csv
@@ -47,3 +46,18 @@ analyzeHeadless work/ghidra-projects Bayonetta -import work/Bayonetta.exe \
 Full analysis of this executable takes about 6.5 minutes. The map stays in
 `work/tables/` and is passed to XRC with `--data`; it is game-derived and is
 never committed.
+
+## Link and run
+
+```shell
+work/llvm-mingw/llvm-mingw-20261202-ucrt-x86_64/bin/clang.exe \
+  -target x86_64-w64-mingw32 -O1 -o work/BayonettaRecomp.exe \
+  work/obj2/*.o work/gen/xrc_table.c runtime/rt.c \
+  -I work/xrc/include -I runtime -include work/gen/xrc_protos.h
+
+work/BayonettaRecomp.exe work/Bayonetta.exe
+```
+
+`runtime/rt.c` reserves the 4 GB guest block, maps the sections, binds the
+import slots and calls the entry. It stops at the first import it has not
+implemented and prints its name; that name is the next thing to implement.
