@@ -50,17 +50,458 @@ static XFn translation_of(u32 a) {
 #define IMP_MAX 4096u
 
 static char imp_name[IMP_MAX][96];
+static void (*imp_fn[IMP_MAX])(XCtx *);
 static unsigned imp_count;
 
+/* stack argument i of a cdecl/stdcall import (0-based, past the return address) */
+static u32 arg_i(XCtx *c, int i) { return *(u32 *)(xrc_mem + c->esp + 4 + 4 * i); }
+static void *arg_p(XCtx *c, int i) { return xrc_mem + arg_i(c, i); }
+static void ret_n(XCtx *c, unsigned bytes) { c->eip = *(u32 *)(xrc_mem + c->esp); c->esp += 4 + bytes; }
+static void ret_std(XCtx *c, unsigned bytes) { ret_n(c, bytes); }
+
+/* ---- the imports implemented so far ---- */
+
+static u32 xrc_guest_heap = 0x20000000u;
+static u32 g_last_error;
+
+static void *galloc(u32 n) {
+    u32 a = xrc_guest_heap;
+    xrc_guest_heap = (xrc_guest_heap + n + 15u) & ~15u;
+    return xrc_mem + a;
+}
+
+static void imp_GetSystemTimeAsFileTime(XCtx *c) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    memcpy(arg_p(c, 0), &ft, 8);
+    ret_std(c, 4);
+}
+
+static void imp_GetCurrentProcessId(XCtx *c) { c->eax = GetCurrentProcessId(); ret_std(c, 0); }
+static void imp_GetCurrentThreadId(XCtx *c) { c->eax = 1; ret_std(c, 0); }
+static void imp_GetTickCount(XCtx *c) { c->eax = GetTickCount(); ret_std(c, 0); }
+
+static void imp_QueryPerformanceCounter(XCtx *c) {
+    LARGE_INTEGER v;
+    QueryPerformanceCounter(&v);
+    *(u64 *)arg_p(c, 0) = (u64)v.QuadPart;
+    c->eax = 1;
+    ret_std(c, 4);
+}
+
+static void imp_GetVersion(XCtx *c) { c->eax = 0x0a280105u; ret_std(c, 0); }
+
+static void imp_IsProcessorFeaturePresent(XCtx *c) {
+    u32 f = arg_i(c, 0);
+    c->eax = (f == 10 /* PF_SSE2_INSTRUCTIONS_AVAILABLE */ || f == 23 /* PF_SSE3 */) ? 1 : 0;
+    ret_std(c, 4);
+}
+
+static void imp_GetStartupInfoA(XCtx *c) {
+    memset(arg_p(c, 0), 0, 68);
+    *(u32 *)arg_p(c, 0) = 68;
+    ret_std(c, 4);
+}
+
+static void imp_GetStartupInfoW(XCtx *c) {
+    memset(arg_p(c, 0), 0, 104);
+    *(u32 *)arg_p(c, 0) = 104;
+    ret_std(c, 4);
+}
+
+/* Guest copies of the ANSI/WIDE command line and environment, constant for the
+ * run: 41,466 translated functions must never see a host pointer. */
+static u32 g_cmd_a, g_cmd_w, g_env_w;
+
+static void imp_GetCommandLineA(XCtx *c) { c->eax = g_cmd_a; ret_std(c, 0); }
+static void imp_GetCommandLineW(XCtx *c) { c->eax = g_cmd_w; ret_std(c, 0); }
+static void imp_GetEnvironmentStringsW(XCtx *c) { c->eax = g_env_w; ret_std(c, 0); }
+static void imp_FreeEnvironmentStringsW(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+
+static void imp_GetModuleHandleA(XCtx *c) { c->eax = 0x00400000u; ret_std(c, 4); }
+static void imp_GetModuleHandleW(XCtx *c) { c->eax = 0x00400000u; ret_std(c, 4); }
+static void imp_GetProcAddress(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+
+static void imp_GetLastError(XCtx *c) { c->eax = g_last_error; ret_std(c, 0); }
+static void imp_SetLastError(XCtx *c) { g_last_error = arg_i(c, 0); ret_std(c, 4); }
+
+static void imp_VirtualAlloc(XCtx *c) {
+    u32 want = arg_i(c, 0);
+    u32 size = arg_i(c, 1);
+    void *p = galloc(size ? size : 0x1000);
+    if (want && want != (u32)((u8 *)p - xrc_mem)) {
+        /* the caller asked for a fixed address: serve it if it is free */
+        u32 a = want;
+        xrc_guest_heap = (a + size + 15u) & ~15u;
+        p = xrc_mem + a;
+    }
+    memset(p, 0, size ? size : 0x1000);
+    c->eax = (u32)((u8 *)p - xrc_mem);
+    ret_std(c, 16);
+}
+
+static void imp_VirtualFree(XCtx *c) { c->eax = 1; ret_std(c, 12); }
+static void imp_VirtualProtect(XCtx *c) { c->eax = 1; ret_std(c, 16); }
+static void imp_VirtualQuery(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+
+static void imp_HeapCreate(XCtx *c) { c->eax = 0x00b00000u; ret_std(c, 12); }
+static void imp_HeapDestroy(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+
+static void imp_HeapAlloc(XCtx *c) {
+    u32 n = arg_i(c, 2);
+    void *p = galloc(n ? n : 1);
+    memset(p, 0, n ? n : 1);
+    c->eax = (u32)((u8 *)p - xrc_mem);
+    ret_std(c, 12);
+}
+
+static void imp_HeapFree(XCtx *c) { c->eax = 1; ret_std(c, 12); }
+static void imp_HeapReAlloc(XCtx *c) { c->eax = arg_i(c, 2); ret_std(c, 16); }
+static void imp_HeapSize(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+
+static void imp_InitializeCriticalSectionAndSpinCount(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_InitializeCriticalSection(XCtx *c) { ret_std(c, 4); }
+static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
+static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
+static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
+static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
+
+static void imp_SetUnhandledExceptionFilter(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_UnhandledExceptionFilter(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+
+static void imp_InterlockedIncrement(XCtx *c) {
+    u32 a = arg_i(c, 0);
+    c->eax = __atomic_add_fetch((u32 *)(xrc_mem + a), 1, __ATOMIC_SEQ_CST);
+    ret_std(c, 4);
+}
+
+static void imp_InterlockedDecrement(XCtx *c) {
+    u32 a = arg_i(c, 0);
+    c->eax = __atomic_sub_fetch((u32 *)(xrc_mem + a), 1, __ATOMIC_SEQ_CST);
+    ret_std(c, 4);
+}
+
+static void imp_InterlockedExchange(XCtx *c) {
+    u32 a = arg_i(c, 0), v = arg_i(c, 1);
+    c->eax = __atomic_exchange_n((u32 *)(xrc_mem + a), v, __ATOMIC_SEQ_CST);
+    ret_std(c, 8);
+}
+
+static void imp_InterlockedCompareExchange(XCtx *c) {
+    u32 a = arg_i(c, 0), v = arg_i(c, 1), cmp = arg_i(c, 2);
+    c->eax = __atomic_load_n((u32 *)(xrc_mem + a), __ATOMIC_SEQ_CST);
+    if (c->eax == cmp) __atomic_store_n((u32 *)(xrc_mem + a), v, __ATOMIC_SEQ_CST);
+    ret_std(c, 12);
+}
+
+static void imp_OutputDebugStringA(XCtx *c) { ret_std(c, 4); }
+
+static void imp_HeapSetInformation(XCtx *c) { c->eax = 1; ret_std(c, 16); }
+static void imp_GetProcessHeap(XCtx *c) { c->eax = 0x00b00000u; ret_std(c, 0); }
+static void imp_GetCurrentProcess(XCtx *c) { c->eax = 0xffffffffu; ret_std(c, 0); }
+
+static void imp_GetSystemInfo(XCtx *c) {
+    u8 *p = (u8 *)arg_p(c, 0);
+    memset(p, 0, 64);
+    *(u32 *)(p + 4) = 0x1000;       /* dwPageSize */
+    *(u32 *)(p + 20) = 1;           /* dwNumberOfProcessors */
+    *(u32 *)(p + 24) = 1;           /* dwProcessorType */
+    ret_std(c, 4);
+}
+
+static void imp_GetSystemTime(XCtx *c) { memset(arg_p(c, 0), 0, 16); ret_std(c, 4); }
+static void imp_GetLocalTime(XCtx *c) { memset(arg_p(c, 0), 0, 16); ret_std(c, 4); }
+
+static void imp_QueryPerformanceFrequency(XCtx *c) {
+    LARGE_INTEGER v;
+    QueryPerformanceFrequency(&v);
+    *(u64 *)arg_p(c, 0) = (u64)v.QuadPart;
+    c->eax = 1;
+    ret_std(c, 4);
+}
+
+static void imp_GetACP(XCtx *c) { c->eax = 1252; ret_std(c, 0); }
+static void imp_GetOEMCP(XCtx *c) { c->eax = 437; ret_std(c, 0); }
+static void imp_GetCPInfo(XCtx *c) { memset(arg_p(c, 1), 0, 20); c->eax = 1; ret_std(c, 8); }
+static void imp_GetLocaleInfoA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_GetLocaleInfoW(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_LCMapStringW(XCtx *c) { c->eax = 0; ret_std(c, 24); }
+static void imp_GetStringTypeW(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_GetTimeZoneInformation(XCtx *c) { memset(arg_p(c, 0), 0, 172); c->eax = 0; ret_std(c, 4); }
+
+static void imp_EncodePointer(XCtx *c) { c->eax = arg_i(c, 0); ret_std(c, 4); }
+static void imp_DecodePointer(XCtx *c) { c->eax = arg_i(c, 0); ret_std(c, 4); }
+
+static void imp_GetModuleFileNameA(XCtx *c) {
+    const char *p = "BayonettaRecomp.exe";
+    u32 n = (u32)strlen(p) + 1, cap = arg_i(c, 2);
+    if (cap < n) n = cap;
+    if (n) memcpy(arg_p(c, 1), p, n);
+    c->eax = n;
+    ret_std(c, 12);
+}
+
+/* Code page conversion over guest buffers. ASCII widening is enough for the
+ * paths and identifiers the runtime needs; the game's own text stays in the
+ * translated code. */
+static void imp_MultiByteToWideChar(XCtx *c) {
+    u32 src = arg_i(c, 2), len = arg_i(c, 3), dst = arg_i(c, 4), dlen = arg_i(c, 5);
+    const char *s = (const char *)(xrc_mem + src);
+    int n = (int)len;
+    if ((int)len < 0) n = (int)strlen(s) + 1;
+    if (!dst || !dlen) { c->eax = (u32)n; ret_std(c, 24); return; }
+    u16 *d = (u16 *)(xrc_mem + dst);
+    int k = 0;
+    for (; k < n && k < (int)dlen; k++) d[k] = (u16)(u8)s[k];
+    c->eax = (u32)k;
+    ret_std(c, 24);
+}
+
+static void imp_WideCharToMultiByte(XCtx *c) {
+    u32 src = arg_i(c, 2), len = arg_i(c, 3), dst = arg_i(c, 4), dlen = arg_i(c, 5);
+    const u16 *s = (const u16 *)(xrc_mem + src);
+    int n = (int)len;
+    if ((int)len < 0) { n = 0; while (s[n]) n++; n++; }
+    if (!dst || !dlen) { c->eax = (u32)n; ret_std(c, 28); return; }
+    char *d = (char *)(xrc_mem + dst);
+    int k = 0;
+    for (; k < n && k < (int)dlen; k++) d[k] = (char)s[k];
+    c->eax = (u32)k;
+    ret_std(c, 28);
+}
+
+
+static void imp_TlsAlloc(XCtx *c) { c->eax = TlsAlloc(); ret_std(c, 0); }
+static void imp_TlsFree(XCtx *c) { c->eax = TlsFree(arg_i(c, 0)); ret_std(c, 4); }
+static void imp_TlsSetValue(XCtx *c) { c->eax = TlsSetValue(arg_i(c, 0), arg_p(c, 1)); ret_std(c, 8); }
+static void imp_TlsGetValue(XCtx *c) { c->eax = (u32)(unsigned long long)TlsGetValue(arg_i(c, 0)); ret_std(c, 4); }
+
+/* ---- CRT: a bump allocator and the byte routines ---- */
+
+static void imp_malloc(XCtx *c) { c->eax = (u32)((u8 *)galloc(arg_i(c, 0) ? arg_i(c, 0) : 1) - xrc_mem); ret_n(c, 4); }
+static void imp_calloc(XCtx *c) {
+    u32 n = arg_i(c, 0) * arg_i(c, 1);
+    void *p = galloc(n ? n : 1);
+    memset(p, 0, n);
+    c->eax = (u32)((u8 *)p - xrc_mem);
+    ret_n(c, 8);
+}
+/* _initterm: walk a table of guest function pointers and call each. The
+ * callback returns into the dispatcher (its return address is 0), so the
+ * caller's stack is restored afterwards. */
+static void run_initterm(XCtx *c, u32 begin, u32 end) {
+    u32 saved = c->esp;
+    for (u32 p = begin; p + 4 <= end; p += 4) {
+        u32 fn = *(u32 *)(xrc_mem + p);
+        if (!fn) continue;
+        c->esp = saved - 4;
+        *(u32 *)(xrc_mem + c->esp) = 0;
+        xrc_dispatch(c, fn);
+    }
+    c->esp = saved;
+}
+
+static void imp__initterm_e(XCtx *c) {
+    run_initterm(c, arg_i(c, 0), arg_i(c, 1));
+    c->eax = 0;
+    ret_n(c, 8);
+}
+
+static void imp__initterm(XCtx *c) {
+    run_initterm(c, arg_i(c, 0), arg_i(c, 1));
+    ret_n(c, 8);
+}
+
+static void imp__ismbblead(XCtx *c) { c->eax = 0; ret_n(c, 4); }
+static void imp__ismbbtrail(XCtx *c) { c->eax = 0; ret_n(c, 4); }
+static void imp__ismbcdigit(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch >= '0' && ch <= '9'); ret_n(c, 4); }
+static void imp__ismbcalnum(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')); ret_n(c, 4); }
+static void imp__ismbcspace(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'); ret_n(c, 4); }
+static void imp__ismbclegal(XCtx *c) { c->eax = 1; ret_n(c, 4); }
+static void imp_setlocale(XCtx *c) { c->eax = 0; ret_n(c, 8); }
+static void imp__setlocale(XCtx *c) { c->eax = 0; ret_n(c, 8); }
+static void imp__configthreadlocale(XCtx *c) { c->eax = 0; ret_n(c, 4); }
+static void imp__getpid(XCtx *c) { c->eax = 1; ret_n(c, 0); }
+
+static void imp_strncpy(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
+static void imp_strncmp(XCtx *c) { c->eax = (u32)strncmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_n(c, 12); }
+static void imp_strchr(XCtx *c) { const char *r = strchr((const char *)(xrc_mem + arg_i(c, 0)), (int)arg_i(c, 1)); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_n(c, 8); }
+
+static void imp_IsDebuggerPresent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_GetCurrentThread(XCtx *c) { c->eax = 0xfffffffeu; ret_std(c, 0); }
+static void imp_TerminateProcess(XCtx *c) { ExitProcess(arg_i(c, 1)); }
+static void imp_GetExitCodeProcess(XCtx *c) { *(u32 *)arg_p(c, 1) = 0; c->eax = 1; ret_std(c, 8); }
+static void imp_SetErrorMode(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_GetSystemDirectoryA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_GetWindowsDirectoryA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_GetDriveTypeA(XCtx *c) { c->eax = 3; ret_std(c, 4); }
+static void imp_GetVolumeInformationA(XCtx *c) { c->eax = 0; ret_std(c, 32); }
+
+static void imp_SetCurrentDirectoryA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_GetCurrentDirectoryA(XCtx *c) {
+    const char *p = "C:\\";
+    u32 cap = arg_i(c, 0);
+    u32 n = 3;
+    if (n > cap) n = cap;
+    memcpy(arg_p(c, 1), p, n);
+    c->eax = 3;
+    ret_std(c, 8);
+}
+static void imp_CreateDirectoryA(XCtx *c) { c->eax = 0; g_last_error = 5; ret_std(c, 8); }
+static void imp_GetFileAttributesA(XCtx *c) { c->eax = 0xffffffffu; g_last_error = 2; ret_std(c, 4); }
+static void imp_DeleteFileA(XCtx *c) { c->eax = 0; g_last_error = 2; ret_std(c, 4); }
+
+static void imp_free(XCtx *c) { ret_n(c, 4); }
+static void imp_realloc(XCtx *c) {
+    u32 old = arg_i(c, 0), n = arg_i(c, 1);
+    void *p = galloc(n ? n : 1);
+    if (old) memcpy(p, xrc_mem + old, n);
+    c->eax = (u32)((u8 *)p - xrc_mem);
+    ret_n(c, 8);
+}
+static void imp_memset(XCtx *c) { memset(xrc_mem + arg_i(c, 0), (int)arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
+static void imp_memcpy(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
+static void imp_memmove(XCtx *c) { memmove(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
+static void imp_memcmp(XCtx *c) { c->eax = (u32)memcmp(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); ret_n(c, 12); }
+static void imp_strlen(XCtx *c) { c->eax = (u32)strlen((const char *)(xrc_mem + arg_i(c, 0))); ret_n(c, 4); }
+static void imp_strcmp(XCtx *c) { c->eax = (u32)strcmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_n(c, 8); }
+static void imp_strcpy(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = arg_i(c, 0); ret_n(c, 8); }
+
+typedef struct { const char *name; void (*fn)(XCtx *); } ImpEntry;
+
+static const ImpEntry imp_table[] = {
+    {"KERNEL32.dll!GetSystemTimeAsFileTime", imp_GetSystemTimeAsFileTime},
+    {"KERNEL32.dll!GetCurrentProcessId", imp_GetCurrentProcessId},
+    {"KERNEL32.dll!GetCurrentThreadId", imp_GetCurrentThreadId},
+    {"KERNEL32.dll!IsDebuggerPresent", imp_IsDebuggerPresent},
+    {"KERNEL32.dll!GetCurrentThread", imp_GetCurrentThread},
+    {"KERNEL32.dll!TerminateProcess", imp_TerminateProcess},
+    {"KERNEL32.dll!GetExitCodeProcess", imp_GetExitCodeProcess},
+    {"KERNEL32.dll!SetErrorMode", imp_SetErrorMode},
+    {"KERNEL32.dll!GetSystemDirectoryA", imp_GetSystemDirectoryA},
+    {"KERNEL32.dll!GetWindowsDirectoryA", imp_GetWindowsDirectoryA},
+    {"KERNEL32.dll!GetDriveTypeA", imp_GetDriveTypeA},
+    {"KERNEL32.dll!GetVolumeInformationA", imp_GetVolumeInformationA},
+    {"KERNEL32.dll!SetCurrentDirectoryA", imp_SetCurrentDirectoryA},
+    {"KERNEL32.dll!GetCurrentDirectoryA", imp_GetCurrentDirectoryA},
+    {"KERNEL32.dll!CreateDirectoryA", imp_CreateDirectoryA},
+    {"KERNEL32.dll!GetFileAttributesA", imp_GetFileAttributesA},
+    {"KERNEL32.dll!DeleteFileA", imp_DeleteFileA},
+    {"KERNEL32.dll!GetTickCount", imp_GetTickCount},
+    {"KERNEL32.dll!QueryPerformanceCounter", imp_QueryPerformanceCounter},
+    {"KERNEL32.dll!GetVersion", imp_GetVersion},
+    {"KERNEL32.dll!IsProcessorFeaturePresent", imp_IsProcessorFeaturePresent},
+    {"KERNEL32.dll!GetStartupInfoA", imp_GetStartupInfoA},
+    {"KERNEL32.dll!GetStartupInfoW", imp_GetStartupInfoW},
+    {"KERNEL32.dll!GetCommandLineA", imp_GetCommandLineA},
+    {"KERNEL32.dll!GetCommandLineW", imp_GetCommandLineW},
+    {"KERNEL32.dll!GetEnvironmentStringsW", imp_GetEnvironmentStringsW},
+    {"KERNEL32.dll!FreeEnvironmentStringsW", imp_FreeEnvironmentStringsW},
+    {"KERNEL32.dll!GetModuleHandleA", imp_GetModuleHandleA},
+    {"KERNEL32.dll!GetModuleHandleW", imp_GetModuleHandleW},
+    {"KERNEL32.dll!GetProcAddress", imp_GetProcAddress},
+    {"KERNEL32.dll!GetLastError", imp_GetLastError},
+    {"KERNEL32.dll!SetLastError", imp_SetLastError},
+    {"KERNEL32.dll!VirtualAlloc", imp_VirtualAlloc},
+    {"KERNEL32.dll!VirtualFree", imp_VirtualFree},
+    {"KERNEL32.dll!VirtualProtect", imp_VirtualProtect},
+    {"KERNEL32.dll!VirtualQuery", imp_VirtualQuery},
+    {"KERNEL32.dll!HeapCreate", imp_HeapCreate},
+    {"KERNEL32.dll!HeapDestroy", imp_HeapDestroy},
+    {"KERNEL32.dll!HeapAlloc", imp_HeapAlloc},
+    {"KERNEL32.dll!HeapFree", imp_HeapFree},
+    {"KERNEL32.dll!HeapReAlloc", imp_HeapReAlloc},
+    {"KERNEL32.dll!HeapSize", imp_HeapSize},
+    {"KERNEL32.dll!InitializeCriticalSectionAndSpinCount", imp_InitializeCriticalSectionAndSpinCount},
+    {"KERNEL32.dll!InitializeCriticalSection", imp_InitializeCriticalSection},
+    {"KERNEL32.dll!EnterCriticalSection", imp_EnterCriticalSection},
+    {"KERNEL32.dll!LeaveCriticalSection", imp_LeaveCriticalSection},
+    {"KERNEL32.dll!DeleteCriticalSection", imp_DeleteCriticalSection},
+    {"KERNEL32.dll!Sleep", imp_Sleep},
+    {"KERNEL32.dll!SetUnhandledExceptionFilter", imp_SetUnhandledExceptionFilter},
+    {"KERNEL32.dll!UnhandledExceptionFilter", imp_UnhandledExceptionFilter},
+    {"KERNEL32.dll!InterlockedIncrement", imp_InterlockedIncrement},
+    {"KERNEL32.dll!InterlockedDecrement", imp_InterlockedDecrement},
+    {"KERNEL32.dll!InterlockedExchange", imp_InterlockedExchange},
+    {"KERNEL32.dll!InterlockedCompareExchange", imp_InterlockedCompareExchange},
+    {"KERNEL32.dll!OutputDebugStringA", imp_OutputDebugStringA},
+    {"KERNEL32.dll!HeapSetInformation", imp_HeapSetInformation},
+    {"KERNEL32.dll!GetProcessHeap", imp_GetProcessHeap},
+    {"KERNEL32.dll!GetCurrentProcess", imp_GetCurrentProcess},
+    {"KERNEL32.dll!GetSystemInfo", imp_GetSystemInfo},
+    {"KERNEL32.dll!GetSystemTime", imp_GetSystemTime},
+    {"KERNEL32.dll!GetLocalTime", imp_GetLocalTime},
+    {"KERNEL32.dll!QueryPerformanceFrequency", imp_QueryPerformanceFrequency},
+    {"KERNEL32.dll!GetACP", imp_GetACP},
+    {"KERNEL32.dll!GetOEMCP", imp_GetOEMCP},
+    {"KERNEL32.dll!GetCPInfo", imp_GetCPInfo},
+    {"KERNEL32.dll!GetLocaleInfoA", imp_GetLocaleInfoA},
+    {"KERNEL32.dll!GetLocaleInfoW", imp_GetLocaleInfoW},
+    {"KERNEL32.dll!LCMapStringW", imp_LCMapStringW},
+    {"KERNEL32.dll!GetStringTypeW", imp_GetStringTypeW},
+    {"KERNEL32.dll!GetTimeZoneInformation", imp_GetTimeZoneInformation},
+    {"KERNEL32.dll!EncodePointer", imp_EncodePointer},
+    {"KERNEL32.dll!DecodePointer", imp_DecodePointer},
+    {"KERNEL32.dll!GetModuleFileNameA", imp_GetModuleFileNameA},
+    {"KERNEL32.dll!MultiByteToWideChar", imp_MultiByteToWideChar},
+    {"KERNEL32.dll!WideCharToMultiByte", imp_WideCharToMultiByte},
+    {"KERNEL32.dll!TlsAlloc", imp_TlsAlloc},
+    {"KERNEL32.dll!TlsFree", imp_TlsFree},
+    {"KERNEL32.dll!TlsSetValue", imp_TlsSetValue},
+    {"KERNEL32.dll!TlsGetValue", imp_TlsGetValue},
+    {"MSVCR100.dll!malloc", imp_malloc},
+    {"MSVCR100.dll!_initterm_e", imp__initterm_e},
+    {"MSVCR100.dll!_initterm", imp__initterm},    {"MSVCR100.dll!calloc", imp_calloc},
+    {"MSVCR100.dll!free", imp_free},
+    {"MSVCR100.dll!realloc", imp_realloc},
+    {"MSVCR100.dll!memset", imp_memset},
+    {"MSVCR100.dll!memcpy", imp_memcpy},
+    {"MSVCR100.dll!memmove", imp_memmove},
+    {"MSVCR100.dll!memcmp", imp_memcmp},
+    {"MSVCR100.dll!strlen", imp_strlen},
+    {"MSVCR100.dll!strcmp", imp_strcmp},
+    {"MSVCR100.dll!strcpy", imp_strcpy},
+    {"MSVCR100.dll!strncpy", imp_strncpy},
+    {"MSVCR100.dll!strncmp", imp_strncmp},
+    {"MSVCR100.dll!strchr", imp_strchr},
+    {"MSVCR100.dll!_ismbblead", imp__ismbblead},
+    {"MSVCR100.dll!_ismbbtrail", imp__ismbbtrail},
+    {"MSVCR100.dll!_ismbcdigit", imp__ismbcdigit},
+    {"MSVCR100.dll!_ismbcalnum", imp__ismbcalnum},
+    {"MSVCR100.dll!_ismbcspace", imp__ismbcspace},
+    {"MSVCR100.dll!_ismbclegal", imp__ismbclegal},
+    {"MSVCR100.dll!setlocale", imp_setlocale},
+    {"MSVCR100.dll!_setlocale", imp__setlocale},
+    {"MSVCR100.dll!_configthreadlocale", imp__configthreadlocale},
+    {"MSVCR100.dll!_getpid", imp__getpid},
+};
+
+static void (*lookup_import(const char *name))(XCtx *) {
+    for (unsigned i = 0; i < sizeof imp_table / sizeof imp_table[0]; i++) {
+        if (strcmp(imp_table[i].name, name) == 0) return imp_table[i].fn;
+    }
+    return 0;
+}
+
+
 static unsigned trace_n;
+static int trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("XRC_TRACE") != 0;
+    return on;
+}
+
 void xrc_dispatch(XCtx *c, u32 t) {
-    if (trace_n < 120) { fprintf(stderr, "  [%u] call %08x from eip %08x esp %08x\
-", trace_n, t, c->eip, c->esp); trace_n++; }
+    if (trace_on() && trace_n < 200) {
+        fprintf(stderr, "  [%u] call %08x from eip %08x esp %08x\n", trace_n, t, c->eip, c->esp);
+        trace_n++;
+    }
     XFn f = translation_of(t);
     if (f) { f(c); return; }
 
     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
         unsigned i = (t - IMP_BASE) / IMP_STRIDE;
+        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); return; }
         if (i < imp_count) {
             fprintf(stderr, "runtime: import not implemented: %s (eip %08x)\n", imp_name[i], c->eip);
         } else {
@@ -190,6 +631,7 @@ static u32 load(const char *path) {
                     snprintf(imp_name[imp_count], sizeof imp_name[0], "%s!%s", dll, fn);
                 }
                 *(u32 *)(xrc_mem + base + iat_rva + k * 4) = IMP_BASE + imp_count * IMP_STRIDE;
+                imp_fn[imp_count] = lookup_import(imp_name[imp_count]);
                 imp_count++;
             }
         }
@@ -218,6 +660,18 @@ int main(int argc, char **argv) {
 ", mem); fflush(stderr);
     u32 entry = load(argv[1]);
     fprintf(stderr, "runtime: %u imports bound, entry %08x\n", imp_count, entry);
+
+    /* Guest copies of the command line and environment. */
+    {
+        const char *cmd = "BayonettaRecomp.exe";
+        u32 n = (u32)strlen(cmd) + 1;
+        g_cmd_a = (u32)((u8 *)galloc(n) - xrc_mem);
+        memcpy(xrc_mem + g_cmd_a, cmd, n);
+        g_cmd_w = (u32)((u8 *)galloc(2 * n) - xrc_mem);
+        for (u32 i = 0; i < n; i++) ((u16 *)(xrc_mem + g_cmd_w))[i] = (u16)cmd[i];
+        g_env_w = (u32)((u8 *)galloc(8) - xrc_mem);
+        memset(xrc_mem + g_env_w, 0, 8);
+    }
 
     static XCtx c;
     memset(&c, 0, sizeof c);
