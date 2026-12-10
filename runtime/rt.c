@@ -342,15 +342,18 @@ static void imp_calloc(XCtx *c) {
 static int g_watched;
 static void run_initterm(XCtx *c, u32 begin, u32 end) {
     u32 saved = c->esp;
+    u32 called = 0;
     for (u32 p = begin; p + 4 <= end; p += 4) {
         u32 fn = *(u32 *)(xrc_mem + p);
         if (!fn) continue;
         c->esp = saved - 4;
         *(u32 *)(xrc_mem + c->esp) = 0;
         xrc_dispatch(c, fn);
+        called++;
         if (*(u32 *)(xrc_mem + 0x05a57944u) && !g_watched) { g_watched = 1; fprintf(stderr, "runtime: object 05a57944 initialised by initialiser at %08x\n", fn); }
     }
     c->esp = saved;
+    if (getenv("XRC_TRACE")) fprintf(stderr, "runtime: _initterm %08x..%08x: %u entries\n", begin, end, called);
 }
 
 static void imp__initterm_e(XCtx *c) {
