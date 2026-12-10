@@ -30,23 +30,33 @@ runtime: a call to 00000000: no function there (return 00c6eafa)
 
 ## The current blocker
 
-`0x05A57944` (in `.data`) is used as a C++ object with a vtable, and the
-vtable pointer is zero. The object is not initialised by any `_initterm`
-initialiser — `rt.c` checks it after each one and stays silent.
+`0x05A57944` (in `.data`) is used as a COM-style object (`[obj] -> vtable ->
+[+0x10]`) and its vtable pointer is zero. Verified facts:
+
+- **The CRT's initialiser lists are genuinely empty in this binary.** The
+  startup calls `_initterm(0x00d9c760, 0x00d9d6b4)` and
+  `_initterm_e(0x00d9d6b8, 0x00d9d6c8)`, and both ranges are inside `.data`'s
+  *uninitialised* tail: the section is 82 MB virtual but only 1 MB on disk, and
+  `0xd9c760` is past the file-backed part. So zero entries is correct
+  behaviour, not a mapping bug, and this game has no C++ static initialisers.
+- Therefore every global object is constructed by **game code**, on a path
+  this run has not taken.
+- No instruction stores to `0x05A57944` by absolute address (byte scan for
+  `c7 05`/`a3`/`89 0d` found none); the 20 references are `push imm` and
+  `mov ecx, imm` followed by virtual calls through `0x00C58070` /
+  `0x00C57FF0` / `0x00C6EAF0`. The constructor must write the vtable through a
+  register.
 
 Next probes, in order:
 
-1. Find whether a constructor for it exists: search the image for stores to
-   `0x05A57944` (`c7 05 44 79 a5 05 ...`) rather than the immediate pattern,
-   which matched padding.
-2. If a constructor exists, find what calls it and why that path was not
-   taken.
-3. Suspects among the stubs: `GetProcAddress` returns 0 unconditionally,
-   `GetModuleHandleA/W` returns the image base for any name, `LoadLibraryA`
-   is not implemented. A C++ singleton registered through a dynamically
-   resolved export would never construct.
-4. Check whether the game expects SEH frames to work: `fs:[0]` is a valid
-   chain head now, but no handler has run yet.
+1. Find the callers of `0x0049D700` (direct `call` scan) and walk the startup
+   order back from there.
+2. Find where the vtable itself lives: the class's vtable is a `.rdata` table
+   whose slot `+0x10` is called; locating it names the class, and the
+   compiler's constructor for it is then findable by its `mov [reg], vtable`
+   store.
+3. Keep `GetProcAddress` / `LoadLibraryA` in mind: a registration step that
+   silently returned 0 would look exactly like this.
 
 ## Commands
 
