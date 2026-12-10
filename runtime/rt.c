@@ -621,6 +621,55 @@ static void imp__splitpath_s(XCtx *c) {
     ret_cdecl(c);
 }
 
+/* ---- the CRT's startup entry points ---- */
+static u32 g_fmode, g_commode;
+
+static void imp___set_app_type(XCtx *c) { ret_cdecl(c); }
+static void imp___setusermatherr(XCtx *c) { ret_cdecl(c); }
+static void imp__set_fmode(XCtx *c) { if (g_fmode) *(u32 *)(xrc_mem + g_fmode) = arg_i(c, 0); c->eax = 0; ret_cdecl(c); }
+static void imp__set_new_mode(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__set_error_mode(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp___p__fmode(XCtx *c) { if (!g_fmode) g_fmode = (u32)((u8 *)galloc(4) - xrc_mem); c->eax = g_fmode; ret_cdecl(c); }
+static void imp___p__commode(XCtx *c) { if (!g_commode) g_commode = (u32)((u8 *)galloc(4) - xrc_mem); c->eax = g_commode; ret_cdecl(c); }
+static void imp__lock(XCtx *c) { ret_cdecl(c); }
+static void imp__unlock(XCtx *c) { ret_cdecl(c); }
+static void imp__amsg_exit(XCtx *c) { ExitProcess(255); }
+static void imp__cexit(XCtx *c) { ExitProcess(0); }
+
+static void imp___getmainargs(XCtx *c) {
+    u32 pargc = arg_i(c, 0), pargv = arg_i(c, 1), penvp = arg_i(c, 2);
+    u32 argv = (u32)((u8 *)galloc(8) - xrc_mem);
+    u32 env = (u32)((u8 *)galloc(4) - xrc_mem);
+    *(u32 *)(xrc_mem + argv) = g_cmd_a;
+    *(u32 *)(xrc_mem + argv + 4) = 0;
+    *(u32 *)(xrc_mem + env) = g_env_w;
+    if (pargc) *(u32 *)(xrc_mem + pargc) = 1;
+    if (pargv) *(u32 *)(xrc_mem + pargv) = argv;
+    if (penvp) *(u32 *)(xrc_mem + penvp) = env;
+    c->eax = 0;
+    ret_cdecl(c);
+}
+
+static void imp__controlfp_s(XCtx *c) {
+    u32 pn = arg_i(c, 0), unNew = arg_i(c, 1), mask = arg_i(c, 2);
+    u32 cw = c->fcw;
+    cw = (cw & ~mask) | (unNew & mask);
+    c->fcw = cw;
+    if (pn) *(u32 *)(xrc_mem + pn) = cw;
+    c->eax = 0;
+    ret_cdecl(c);
+}
+
+static void imp__controlfp(XCtx *c) {
+    u32 unNew = arg_i(c, 0), mask = arg_i(c, 1);
+    c->fcw = (c->fcw & ~mask) | (unNew & mask);
+    c->eax = c->fcw;
+    ret_cdecl(c);
+}
+
+static void imp__onexit(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp__atexit(XCtx *c) { c->eax = arg_i(c, 0) ? 0 : 0; ret_cdecl(c); }
+
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
     u32 old = arg_i(c, 0), n = arg_i(c, 1);
@@ -721,6 +770,22 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!TlsGetValue", imp_TlsGetValue},
     {"MSVCR100.dll!malloc", imp_malloc},
     {"MSVCR100.dll!sprintf_s", imp_sprintf_s},
+    {"MSVCR100.dll!__set_app_type", imp___set_app_type},
+    {"MSVCR100.dll!__setusermatherr", imp___setusermatherr},
+    {"MSVCR100.dll!_set_fmode", imp__set_fmode},
+    {"MSVCR100.dll!_set_new_mode", imp__set_new_mode},
+    {"MSVCR100.dll!_set_error_mode", imp__set_error_mode},
+    {"MSVCR100.dll!__p__fmode", imp___p__fmode},
+    {"MSVCR100.dll!__p__commode", imp___p__commode},
+    {"MSVCR100.dll!_lock", imp__lock},
+    {"MSVCR100.dll!_unlock", imp__unlock},
+    {"MSVCR100.dll!_amsg_exit", imp__amsg_exit},
+    {"MSVCR100.dll!_cexit", imp__cexit},
+    {"MSVCR100.dll!__getmainargs", imp___getmainargs},
+    {"MSVCR100.dll!_controlfp_s", imp__controlfp_s},
+    {"MSVCR100.dll!_controlfp", imp__controlfp},
+    {"MSVCR100.dll!_onexit", imp__onexit},
+    {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
     {"MSVCR100.dll!strcpy_s", imp_strcpy_s},
     {"MSVCR100.dll!strncpy_s", imp_strncpy_s},
@@ -878,7 +943,11 @@ static u32 load(const char *path) {
         u32 rawsize = rd32(d, sh + 16);
         u32 rawptr = rd32(d, sh + 20);
         if (!rawsize) continue;
-        memcpy(xrc_mem + va, d + rawptr, rawsize < vsize ? rawsize : vsize);
+        /* Section VirtualAddress is an RVA; the game addresses everything as
+         * image base + RVA, so the copy belongs there too. Without the base,
+         * .rdata lands 4 MB below where every reference points and the CRT's
+         * initialiser table reads as zero. */
+        memcpy(xrc_mem + base + va, d + rawptr, rawsize < vsize ? rawsize : vsize);
     }
 
     /* RVA -> file offset, through the section table */

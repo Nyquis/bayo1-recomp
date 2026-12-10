@@ -39,6 +39,8 @@ New-Item -ItemType Directory -Force -Path $gen | Out-Null
 
 $env:XRC_DIRECT_ABI = '0'
 $env:XRC_RET_VERIFY = '1'
+# xrc looks for overrides/<NAME> relative to the current directory.
+Push-Location $Repo
 try {
     & $xrc --exe $exe --override Bayonetta --data $tables --all `
         --out $gen --table (Join-Path $gen 'xrc_table.c') `
@@ -48,6 +50,7 @@ try {
 finally {
     Remove-Item Env:\XRC_DIRECT_ABI -ErrorAction SilentlyContinue
     Remove-Item Env:\XRC_RET_VERIFY -ErrorAction SilentlyContinue
+    Pop-Location
 }
 
 $table = Join-Path $gen 'xrc_table.c'
