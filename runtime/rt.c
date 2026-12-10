@@ -271,10 +271,60 @@ static void imp_WideCharToMultiByte(XCtx *c) {
 }
 
 
-static void imp_TlsAlloc(XCtx *c) { c->eax = TlsAlloc(); ret_std(c, 0); }
-static void imp_TlsFree(XCtx *c) { c->eax = TlsFree(arg_i(c, 0)); ret_std(c, 4); }
-static void imp_TlsSetValue(XCtx *c) { c->eax = TlsSetValue(arg_i(c, 0), arg_p(c, 1)); ret_std(c, 8); }
-static void imp_TlsGetValue(XCtx *c) { c->eax = (u32)(unsigned long long)TlsGetValue(arg_i(c, 0)); ret_std(c, 4); }
+/* ---- the guest TEB ----
+ * xrc.h resolves fs: through xrc_teb, so the guest needs a real TEB block:
+ * the SEH chain at fs:[0], the stack bounds at fs:[4] and fs:[8], the self
+ * pointers, and the TLS array at fs:[0x2c] that the CRT indexes directly. With
+ * xrc_teb = 0 those reads landed on the bottom of the image instead. */
+static u32 g_teb, g_tls_array;
+static u32 g_tls_used;
+
+static void setup_teb(void) {
+    g_teb = (u32)((u8 *)galloc(0x1000) - xrc_mem);
+    memset(xrc_mem + g_teb, 0, 0x1000);
+    g_tls_array = (u32)((u8 *)galloc(64 * 4) - xrc_mem);
+    memset(xrc_mem + g_tls_array, 0, 64 * 4);
+
+    *(u32 *)(xrc_mem + g_teb + 0x00) = 0xffffffffu; /* SEH chain: end */
+    *(u32 *)(xrc_mem + g_teb + 0x04) = 0x00f00000u; /* stack base (top) */
+    *(u32 *)(xrc_mem + g_teb + 0x08) = 0x00100000u; /* stack limit */
+    *(u32 *)(xrc_mem + g_teb + 0x0c) = g_teb;       /* self */
+    *(u32 *)(xrc_mem + g_teb + 0x18) = g_teb;       /* self */
+    *(u32 *)(xrc_mem + g_teb + 0x20) = 1;           /* process id */
+    *(u32 *)(xrc_mem + g_teb + 0x24) = 1;           /* thread id */
+    *(u32 *)(xrc_mem + g_teb + 0x2c) = g_tls_array; /* thread-local storage */
+
+    xrc_seg_fs = g_teb;
+    xrc_tls()->teb = g_teb;
+}
+
+static void imp_TlsAlloc(XCtx *c) {
+    for (u32 i = 0; i < 64; i++) {
+        if (!(g_tls_used & (1u << i))) { g_tls_used |= 1u << i; c->eax = i; ret_std(c, 0); return; }
+    }
+    c->eax = 0xffffffffu;
+    ret_std(c, 0);
+}
+
+static void imp_TlsFree(XCtx *c) {
+    u32 i = arg_i(c, 0);
+    if (i < 64) { g_tls_used &= ~(1u << i); c->eax = 1; } else c->eax = 0;
+    ret_std(c, 4);
+}
+
+static void imp_TlsSetValue(XCtx *c) {
+    u32 i = arg_i(c, 0);
+    if (i >= 64) { c->eax = 0; ret_std(c, 8); return; }
+    *(u32 *)(xrc_mem + g_tls_array + i * 4) = arg_i(c, 1);
+    c->eax = 1;
+    ret_std(c, 8);
+}
+
+static void imp_TlsGetValue(XCtx *c) {
+    u32 i = arg_i(c, 0);
+    c->eax = i < 64 ? *(u32 *)(xrc_mem + g_tls_array + i * 4) : 0;
+    ret_std(c, 4);
+}
 
 /* ---- CRT: a bump allocator and the byte routines ---- */
 
@@ -289,6 +339,7 @@ static void imp_calloc(XCtx *c) {
 /* _initterm: walk a table of guest function pointers and call each. The
  * callback returns into the dispatcher (its return address is 0), so the
  * caller's stack is restored afterwards. */
+static int g_watched;
 static void run_initterm(XCtx *c, u32 begin, u32 end) {
     u32 saved = c->esp;
     for (u32 p = begin; p + 4 <= end; p += 4) {
@@ -297,6 +348,7 @@ static void run_initterm(XCtx *c, u32 begin, u32 end) {
         c->esp = saved - 4;
         *(u32 *)(xrc_mem + c->esp) = 0;
         xrc_dispatch(c, fn);
+        if (*(u32 *)(xrc_mem + 0x05a57944u) && !g_watched) { g_watched = 1; fprintf(stderr, "runtime: object 05a57944 initialised by initialiser at %08x\n", fn); }
     }
     c->esp = saved;
 }
@@ -888,6 +940,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "step: memory reserved at %p\
 ", mem); fflush(stderr);
     u32 entry = load(argv[1]);
+    setup_teb();
     fprintf(stderr, "runtime: %u imports bound, entry %08x\n", imp_count, entry);
 
     /* Guest copies of the command line and environment. */
