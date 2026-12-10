@@ -56,8 +56,8 @@ static unsigned imp_count;
 /* stack argument i of a cdecl/stdcall import (0-based, past the return address) */
 static u32 arg_i(XCtx *c, int i) { return *(u32 *)(xrc_mem + c->esp + 4 + 4 * i); }
 static void *arg_p(XCtx *c, int i) { return xrc_mem + arg_i(c, i); }
-static void ret_n(XCtx *c, unsigned bytes) { c->eip = *(u32 *)(xrc_mem + c->esp); c->esp += 4 + bytes; }
-static void ret_std(XCtx *c, unsigned bytes) { ret_n(c, bytes); }
+static void ret_cdecl(XCtx *c) { c->eip = *(u32 *)(xrc_mem + c->esp); c->esp += 4; }
+static void ret_std(XCtx *c, unsigned bytes) { c->eip = *(u32 *)(xrc_mem + c->esp); c->esp += 4 + bytes; }
 
 /* ---- the imports implemented so far ---- */
 
@@ -262,12 +262,12 @@ static void imp_WideCharToMultiByte(XCtx *c) {
     const u16 *s = (const u16 *)(xrc_mem + src);
     int n = (int)len;
     if ((int)len < 0) { n = 0; while (s[n]) n++; n++; }
-    if (!dst || !dlen) { c->eax = (u32)n; ret_std(c, 28); return; }
+    if (!dst || !dlen) { c->eax = (u32)n; ret_std(c, 32); return; }
     char *d = (char *)(xrc_mem + dst);
     int k = 0;
     for (; k < n && k < (int)dlen; k++) d[k] = (char)s[k];
     c->eax = (u32)k;
-    ret_std(c, 28);
+    ret_std(c, 32);
 }
 
 
@@ -278,13 +278,13 @@ static void imp_TlsGetValue(XCtx *c) { c->eax = (u32)(unsigned long long)TlsGetV
 
 /* ---- CRT: a bump allocator and the byte routines ---- */
 
-static void imp_malloc(XCtx *c) { c->eax = (u32)((u8 *)galloc(arg_i(c, 0) ? arg_i(c, 0) : 1) - xrc_mem); ret_n(c, 4); }
+static void imp_malloc(XCtx *c) { c->eax = (u32)((u8 *)galloc(arg_i(c, 0) ? arg_i(c, 0) : 1) - xrc_mem); ret_cdecl(c); }
 static void imp_calloc(XCtx *c) {
     u32 n = arg_i(c, 0) * arg_i(c, 1);
     void *p = galloc(n ? n : 1);
     memset(p, 0, n);
     c->eax = (u32)((u8 *)p - xrc_mem);
-    ret_n(c, 8);
+    ret_cdecl(c);
 }
 /* _initterm: walk a table of guest function pointers and call each. The
  * callback returns into the dispatcher (its return address is 0), so the
@@ -304,28 +304,28 @@ static void run_initterm(XCtx *c, u32 begin, u32 end) {
 static void imp__initterm_e(XCtx *c) {
     run_initterm(c, arg_i(c, 0), arg_i(c, 1));
     c->eax = 0;
-    ret_n(c, 8);
+    ret_cdecl(c);
 }
 
 static void imp__initterm(XCtx *c) {
     run_initterm(c, arg_i(c, 0), arg_i(c, 1));
-    ret_n(c, 8);
+    ret_cdecl(c);
 }
 
-static void imp__ismbblead(XCtx *c) { c->eax = 0; ret_n(c, 4); }
-static void imp__ismbbtrail(XCtx *c) { c->eax = 0; ret_n(c, 4); }
-static void imp__ismbcdigit(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch >= '0' && ch <= '9'); ret_n(c, 4); }
-static void imp__ismbcalnum(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')); ret_n(c, 4); }
-static void imp__ismbcspace(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'); ret_n(c, 4); }
-static void imp__ismbclegal(XCtx *c) { c->eax = 1; ret_n(c, 4); }
-static void imp_setlocale(XCtx *c) { c->eax = 0; ret_n(c, 8); }
-static void imp__setlocale(XCtx *c) { c->eax = 0; ret_n(c, 8); }
-static void imp__configthreadlocale(XCtx *c) { c->eax = 0; ret_n(c, 4); }
-static void imp__getpid(XCtx *c) { c->eax = 1; ret_n(c, 0); }
+static void imp__ismbblead(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__ismbbtrail(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__ismbcdigit(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch >= '0' && ch <= '9'); ret_cdecl(c); }
+static void imp__ismbcalnum(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')); ret_cdecl(c); }
+static void imp__ismbcspace(XCtx *c) { u32 ch = arg_i(c, 0) & 0xff; c->eax = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'); ret_cdecl(c); }
+static void imp__ismbclegal(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_setlocale(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__setlocale(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__configthreadlocale(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp__getpid(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 
-static void imp_strncpy(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
-static void imp_strncmp(XCtx *c) { c->eax = (u32)strncmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_n(c, 12); }
-static void imp_strchr(XCtx *c) { const char *r = strchr((const char *)(xrc_mem + arg_i(c, 0)), (int)arg_i(c, 1)); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_n(c, 8); }
+static void imp_strncpy(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp_strncmp(XCtx *c) { c->eax = (u32)strncmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
+static void imp_strchr(XCtx *c) { const char *r = strchr((const char *)(xrc_mem + arg_i(c, 0)), (int)arg_i(c, 1)); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
 
 static void imp_IsDebuggerPresent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_GetCurrentThread(XCtx *c) { c->eax = 0xfffffffeu; ret_std(c, 0); }
@@ -351,21 +351,236 @@ static void imp_CreateDirectoryA(XCtx *c) { c->eax = 0; g_last_error = 5; ret_st
 static void imp_GetFileAttributesA(XCtx *c) { c->eax = 0xffffffffu; g_last_error = 2; ret_std(c, 4); }
 static void imp_DeleteFileA(XCtx *c) { c->eax = 0; g_last_error = 2; ret_std(c, 4); }
 
-static void imp_free(XCtx *c) { ret_n(c, 4); }
+/* ---- the guest formatter ----
+ * The CRT's printf family with its arguments on the guest stack. The format
+ * string is guest memory, so it is parsed here and each conversion is handed to
+ * the host's snprintf with one already-read value; that keeps the host's own
+ * printf from walking our stack. */
+static u64 rd64(const void *p) { u64 v; memcpy(&v, p, 8); return v; }
+
+static int fmt_guest(char *out, u32 cap, const char *fmt, u32 argbase, int *slots) {
+    u32 k = 0;
+    u32 n = 0;
+    const char *f = fmt;
+
+    while (*f) {
+        if (*f != '%') {
+            if (n + 1 < cap) out[n] = *f;
+            n++;
+            f++;
+            continue;
+        }
+        if (f[1] == '%') {
+            if (n + 1 < cap) out[n] = '%';
+            n++;
+            f += 2;
+            continue;
+        }
+
+        /* rebuild the conversion without MSVC's length modifiers */
+        char spec[32];
+        unsigned sp = 0;
+        spec[sp++] = '%';
+        f++;
+        while (*f && strchr("-+ #0", *f)) spec[sp++] = *f++;
+        while (*f >= '0' && *f <= '9') spec[sp++] = *f++;
+        if (*f == '.') {
+            spec[sp++] = *f++;
+            while (*f >= '0' && *f <= '9') spec[sp++] = *f++;
+        }
+
+        int wide = 0, big = 0;
+        if (f[0] == 'I' && f[1] == '6' && f[2] == '4') { big = 1; f += 3; }
+        else if (f[0] == 'I' && f[1] == '3' && f[2] == '2') { f += 3; }
+        else if (f[0] == 'l' && f[1] == 'l') { big = 1; f += 2; }
+        else if (f[0] == 'l') { big = 1; f++; }
+        else if (f[0] == 'h' && f[1] == 'h') { f += 2; }
+        else if (f[0] == 'h') { f++; }
+        else if (f[0] == 'w') { f++; }
+
+        char conv = *f ? *f++ : 0;
+        char tmp[512];
+        int wrote = 0;
+
+        switch (conv) {
+        case 's': {
+            u32 p = *(u32 *)(xrc_mem + argbase + 4 * k);
+            k += 1;
+            const char *s = p ? (const char *)(xrc_mem + p) : "(null)";
+            spec[sp++] = 's';
+            spec[sp] = 0;
+            wrote = snprintf(tmp, sizeof tmp, spec, s);
+            break;
+        }
+        case 'S': {
+            u32 p = *(u32 *)(xrc_mem + argbase + 4 * k);
+            k += 1;
+            static char narrow[512];
+            const u16 *w = p ? (const u16 *)(xrc_mem + p) : 0;
+            unsigned i = 0;
+            if (w) for (; w[i] && i < sizeof narrow - 1; i++) narrow[i] = (char)w[i];
+            narrow[i] = 0;
+            spec[sp++] = 's';
+            spec[sp] = 0;
+            wrote = snprintf(tmp, sizeof tmp, spec, w ? narrow : "(null)");
+            break;
+        }
+        case 'c': {
+            int v = (int)*(u32 *)(xrc_mem + argbase + 4 * k);
+            k += 1;
+            spec[sp++] = 'c';
+            spec[sp] = 0;
+            wrote = snprintf(tmp, sizeof tmp, spec, v);
+            break;
+        }
+        case 'd': case 'i': {
+            spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = 'd'; spec[sp] = 0;
+            if (big) { s64 v = (s64)rd64(xrc_mem + argbase + 4 * k); k += 2; wrote = snprintf(tmp, sizeof tmp, spec, (long long)v); }
+            else { s32 v = (s32)*(u32 *)(xrc_mem + argbase + 4 * k); k += 1; wrote = snprintf(tmp, sizeof tmp, spec, (long long)v); }
+            break;
+        }
+        case 'u': case 'x': case 'X': case 'o': {
+            char nc = conv;
+            spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = nc; spec[sp] = 0;
+            if (big) { u64 v = rd64(xrc_mem + argbase + 4 * k); k += 2; wrote = snprintf(tmp, sizeof tmp, spec, (unsigned long long)v); }
+            else { u32 v = *(u32 *)(xrc_mem + argbase + 4 * k); k += 1; wrote = snprintf(tmp, sizeof tmp, spec, (unsigned long long)v); }
+            break;
+        }
+        case 'p': {
+            u32 v = *(u32 *)(xrc_mem + argbase + 4 * k);
+            k += 1;
+            spec[sp++] = 's'; spec[sp] = 0;
+            wrote = snprintf(tmp, sizeof tmp, spec, "");
+            wrote = snprintf(tmp, sizeof tmp, "%08x", v);
+            break;
+        }
+        case 'f': case 'e': case 'E': case 'g': case 'G': {
+            spec[sp++] = conv; spec[sp] = 0;
+            double v = (double)rd64(xrc_mem + argbase + 4 * k);
+            k += 2;
+            wrote = snprintf(tmp, sizeof tmp, spec, v);
+            break;
+        }
+        case 0:
+            k = k;
+            goto done;
+        default: {
+            spec[sp++] = conv; spec[sp] = 0;
+            wrote = snprintf(tmp, sizeof tmp, spec);
+            break;
+        }
+        }
+
+        if (wrote < 0) wrote = 0;
+        if (wrote > (int)sizeof tmp - 1) wrote = (int)sizeof tmp - 1;
+        for (int i = 0; i < wrote; i++) {
+            if (n + 1 < cap) out[n] = tmp[i];
+            n++;
+        }
+    }
+
+done:
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+    *slots = (int)k;
+    return (int)n;
+}
+
+static void imp_sprintf_s(XCtx *c) {
+    u32 buf = arg_i(c, 0), cap = arg_i(c, 1), f = arg_i(c, 2);
+    int used = 0;
+    int n = fmt_guest((char *)(xrc_mem + buf), cap, (const char *)(xrc_mem + f), c->esp + 4 + 12, &used);
+    c->eax = (u32)n;
+    ret_cdecl(c);
+    (void)used;
+}
+
+static void imp__snprintf(XCtx *c) {
+    u32 buf = arg_i(c, 0), cap = arg_i(c, 1), f = arg_i(c, 2);
+    int used = 0;
+    int n = fmt_guest((char *)(xrc_mem + buf), cap, (const char *)(xrc_mem + f), c->esp + 4 + 12, &used);
+    c->eax = (u32)n;
+    ret_cdecl(c);
+    (void)used;
+}
+
+static void imp_sprintf(XCtx *c) {
+    u32 buf = arg_i(c, 0), f = arg_i(c, 1);
+    int used = 0;
+    int n = fmt_guest((char *)(xrc_mem + buf), 0x7fffffffu, (const char *)(xrc_mem + f), c->esp + 4 + 8, &used);
+    c->eax = (u32)n;
+    ret_cdecl(c);
+    (void)used;
+}
+
+static void imp_strcpy_s(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
+static void imp_strncpy_s(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2)), arg_i(c, 1)); c->eax = 0; ret_cdecl(c); }
+static void imp_strcat_s(XCtx *c) { strcat((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
+static void imp_memcpy_s(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 2), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
+static void imp_atoi(XCtx *c) { c->eax = (u32)atoi((const char *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
+static void imp_strtol(XCtx *c) { c->eax = (u32)strtol((const char *)(xrc_mem + arg_i(c, 0)), 0, (int)arg_i(c, 2)); ret_cdecl(c); }
+static void imp_strstr(XCtx *c) { const char *r = strstr((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
+static void imp__stricmp(XCtx *c) { c->eax = (u32)_stricmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
+static void imp__strnicmp(XCtx *c) { c->eax = (u32)_strnicmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
+static void imp_toupper(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'a' && ch <= 'z') ? ch - 32 : ch; ret_cdecl(c); }
+static void imp_tolower(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'A' && ch <= 'Z') ? ch + 32 : ch; ret_cdecl(c); }
+
+/* _splitpath_s: drive, directory, name, extension, into caller-sized buffers. */
+static void copy_cap(u32 dst, u32 cap, const char *s, unsigned len) {
+    if (!dst || !cap) return;
+    unsigned n = len < cap - 1 ? len : cap - 1;
+    memcpy(xrc_mem + dst, s, n);
+    *(char *)(xrc_mem + dst + n) = 0;
+}
+
+static void imp__splitpath_s(XCtx *c) {
+    const char *p = (const char *)(xrc_mem + arg_i(c, 0));
+    char dr[8] = {0}, di[512] = {0}, fn[512] = {0}, ex[64] = {0};
+    const char *name = p;
+
+    if (p[0] && p[1] == ':') { dr[0] = p[0]; dr[1] = ':'; name = p + 2; }
+
+    const char *last = name;
+    for (const char *q = name; *q; q++) if (*q == '/' || *q == '\\') last = q + 1;
+    unsigned dl = (unsigned)(last - name);
+    if (dl > sizeof di - 1) dl = sizeof di - 1;
+    memcpy(di, name, dl);
+    di[dl] = 0;
+    name = last;
+
+    const char *dot = strrchr(name, '.');
+    if (dot) {
+        unsigned nl = (unsigned)(dot - name);
+        if (nl > sizeof fn - 1) nl = sizeof fn - 1;
+        memcpy(fn, name, nl);
+        fn[nl] = 0;
+        strncpy(ex, dot, sizeof ex - 1);
+    } else {
+        strncpy(fn, name, sizeof fn - 1);
+    }
+
+    copy_cap(arg_i(c, 1), arg_i(c, 2), dr, (unsigned)strlen(dr));
+    copy_cap(arg_i(c, 3), arg_i(c, 4), di, (unsigned)strlen(di));
+    copy_cap(arg_i(c, 5), arg_i(c, 6), fn, (unsigned)strlen(fn));
+    copy_cap(arg_i(c, 7), arg_i(c, 8), ex, (unsigned)strlen(ex));
+    c->eax = 0;
+    ret_cdecl(c);
+}
+
+static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
     u32 old = arg_i(c, 0), n = arg_i(c, 1);
     void *p = galloc(n ? n : 1);
     if (old) memcpy(p, xrc_mem + old, n);
     c->eax = (u32)((u8 *)p - xrc_mem);
-    ret_n(c, 8);
+    ret_cdecl(c);
 }
-static void imp_memset(XCtx *c) { memset(xrc_mem + arg_i(c, 0), (int)arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
-static void imp_memcpy(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
-static void imp_memmove(XCtx *c) { memmove(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_n(c, 12); }
-static void imp_memcmp(XCtx *c) { c->eax = (u32)memcmp(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); ret_n(c, 12); }
-static void imp_strlen(XCtx *c) { c->eax = (u32)strlen((const char *)(xrc_mem + arg_i(c, 0))); ret_n(c, 4); }
-static void imp_strcmp(XCtx *c) { c->eax = (u32)strcmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_n(c, 8); }
-static void imp_strcpy(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = arg_i(c, 0); ret_n(c, 8); }
+static void imp_memset(XCtx *c) { memset(xrc_mem + arg_i(c, 0), (int)arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp_memcpy(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp_memmove(XCtx *c) { memmove(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp_memcmp(XCtx *c) { c->eax = (u32)memcmp(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 1), arg_i(c, 2)); ret_cdecl(c); }
+static void imp_strlen(XCtx *c) { c->eax = (u32)strlen((const char *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
+static void imp_strcmp(XCtx *c) { c->eax = (u32)strcmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
+static void imp_strcpy(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = arg_i(c, 0); ret_cdecl(c); }
 
 typedef struct { const char *name; void (*fn)(XCtx *); } ImpEntry;
 
@@ -450,6 +665,20 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!TlsSetValue", imp_TlsSetValue},
     {"KERNEL32.dll!TlsGetValue", imp_TlsGetValue},
     {"MSVCR100.dll!malloc", imp_malloc},
+    {"MSVCR100.dll!sprintf_s", imp_sprintf_s},
+    {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
+    {"MSVCR100.dll!strcpy_s", imp_strcpy_s},
+    {"MSVCR100.dll!strncpy_s", imp_strncpy_s},
+    {"MSVCR100.dll!strcat_s", imp_strcat_s},
+    {"MSVCR100.dll!memcpy_s", imp_memcpy_s},
+    {"MSVCR100.dll!atoi", imp_atoi},
+    {"MSVCR100.dll!strtol", imp_strtol},
+    {"MSVCR100.dll!strstr", imp_strstr},
+    {"MSVCR100.dll!_stricmp", imp__stricmp},
+    {"MSVCR100.dll!_strnicmp", imp__strnicmp},
+    {"MSVCR100.dll!toupper", imp_toupper},
+    {"MSVCR100.dll!tolower", imp_tolower},    {"MSVCR100.dll!_snprintf", imp__snprintf},
+    {"MSVCR100.dll!sprintf", imp_sprintf},
     {"MSVCR100.dll!_initterm_e", imp__initterm_e},
     {"MSVCR100.dll!_initterm", imp__initterm},    {"MSVCR100.dll!calloc", imp_calloc},
     {"MSVCR100.dll!free", imp_free},
@@ -525,7 +754,7 @@ void xrc_imp_enter(u32 slot) { (void)slot; }
 void xrc_preempt_n(XCtx *c) { c->pre_n = 0; }
 void xrc_spin_yield(void) { SwitchToThread(); }
 
-void xrc_bad_return(XCtx *c, u32 t) { die("returned to an unexpected address from %08x", t); (void)c; }
+void xrc_bad_return(XCtx *c, u32 t) { fprintf(stderr, "runtime: call to %08x returned to %08x, expected %08x (esp %08x)\n", t, c->eip, *(u32 *)(xrc_mem + c->esp), c->esp); fflush(stderr); ExitProcess(4); }
 void xrc_stack_bad(XCtx *c, u32 t, u32 esp, u32 want) { (void)c; (void)esp; die("stack unbalanced after a call to %08x", t); }
 void xrc_ud(XCtx *c, u32 a) { (void)c; die("undefined or privileged instruction at %08x", a); }
 void xrc_flbad(u32 a) { die("flag mismatch at %08x", a); }
