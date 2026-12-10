@@ -9,6 +9,7 @@ inside `work/` or to stdout.
 | `build-xrc.ps1` | Downloads a pinned Odin, applies XRC's i386 decoder patch, builds `work/xrc/xrc.exe` |
 | `ghidra/ExportFunctionMap.java` | Ghidra post-script: exports `function_map.csv` for XRC |
 | `build-game.ps1` | Compiles the generated pages and writes `work/obj/*.o` (no link yet) |
+| `translate.ps1` | Runs xrc with the two build flags this runtime needs, and writes the prototypes header |
 
 ## Import inventory
 

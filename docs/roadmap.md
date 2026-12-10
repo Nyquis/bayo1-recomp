@@ -51,11 +51,11 @@ Execution reaches the CRT's first import and stops by name:
 `KERNEL32.dll!GetSystemTimeAsFileTime`. That is the intended loop from here —
 implement imports until the next named stop.
 
-**Progress (2026-12-10, imports):** 104 imports implemented (79 `KERNEL32`,
-25 `MSVCR100`), including `_initterm`/`_initterm_e` with guest callbacks, a
-guest heap, TLS, critical sections and atomics. Execution now leaves the CRT
-and runs game code, stopping at `0x0049D710` on `MSVCR100.dll!sprintf_s` —
-the first varargs entry point.
+**Progress (2026-12-10, imports):** 118 imports implemented (90 `KERNEL32`,
+28 `MSVCR100`), including `_initterm`/`_initterm_e` with guest callbacks, a
+guest heap, TLS, critical sections, atomics, the printf family and the secure
+CRT string routines. Execution now runs game initialisation, stopping on an
+indirect call to `0x00000000` reached from `0x00C576E0`.
 
 ## Phase 2 - first frame
 
