@@ -120,7 +120,7 @@ static void imp_FreeEnvironmentStringsW(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 
 static void imp_GetModuleHandleA(XCtx *c) { c->eax = 0x00400000u; ret_std(c, 4); }
 static void imp_GetModuleHandleW(XCtx *c) { c->eax = 0x00400000u; ret_std(c, 4); }
-static void imp_GetProcAddress(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_GetProcAddress(XCtx *c) { u32 n = arg_i(c, 1); fprintf(stderr, "runtime: GetProcAddress(0x%08x, \"%s\")\n", arg_i(c, 0), n ? (const char *)(xrc_mem + n) : "(ordinal)"); c->eax = 0; ret_std(c, 8); }
 
 static void imp_GetLastError(XCtx *c) { c->eax = g_last_error; ret_std(c, 0); }
 static void imp_SetLastError(XCtx *c) { g_last_error = arg_i(c, 0); ret_std(c, 4); }
@@ -722,7 +722,7 @@ static int trace_on(void) {
 
 void xrc_dispatch(XCtx *c, u32 t) {
     if (trace_on() && trace_n < 200) {
-        fprintf(stderr, "  [%u] call %08x from eip %08x esp %08x\n", trace_n, t, c->eip, c->esp);
+        if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from eip %08x esp %08x\n", trace_n, t, c->eip, c->esp);
         trace_n++;
     }
     XFn f = translation_of(t);
@@ -741,6 +741,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
     }
 
     fprintf(stderr, "runtime: a call to %08x: no function there (eip %08x, esp %08x, return %08x)\n", t, c->eip, c->esp, *(u32 *)(xrc_mem + c->esp));
+        { u32 obj = c->esi, vt = *(u32 *)(xrc_mem + obj); fprintf(stderr, "  object %08x vtable %08x: %08x %08x %08x %08x %08x %08x\n", obj, vt, *(u32 *)(xrc_mem + vt), *(u32 *)(xrc_mem + vt + 4), *(u32 *)(xrc_mem + vt + 8), *(u32 *)(xrc_mem + vt + 12), *(u32 *)(xrc_mem + vt + 16), *(u32 *)(xrc_mem + vt + 20)); }
     fflush(stderr);
     ExitProcess(3);
 }
@@ -865,7 +866,6 @@ static u32 load(const char *path) {
             }
         }
     }
-
     return entry;
 }
 
