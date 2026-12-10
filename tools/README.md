@@ -8,6 +8,7 @@ inside `work/` or to stdout.
 | `pe-imports.ps1` | Lists a PE file's import table, one `module<TAB>function` line each |
 | `build-xrc.ps1` | Downloads a pinned Odin, applies XRC's i386 decoder patch, builds `work/xrc/xrc.exe` |
 | `ghidra/ExportFunctionMap.java` | Ghidra post-script: exports `function_map.csv` for XRC |
+| `build-game.ps1` | Compiles the generated pages and writes `work/obj/*.o` (no link yet) |
 
 ## Import inventory
 

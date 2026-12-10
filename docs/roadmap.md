@@ -6,7 +6,7 @@ only when the criteria are met.
 | Phase | Goal | Status |
 |---|---|---|
 | 0 | Feasibility: function map, XRC coverage, import ownership | **passed** (99.92%) |
-| 1 | Boot: runtime skeleton, whole executable translated and linked | not started |
+| 1 | Boot: runtime skeleton, whole executable translated and linked | in progress (pages compile) |
 | 2 | First frame: D3D9Ex + D3DX forwarding shim | not started |
 | 3 | Playable: input, audio, saves, movies, frame pacing | not started |
 | 4 | Modern: native renderer, F1 menu, HDR, upscalers, ultrawide | not started |
@@ -38,6 +38,11 @@ code.
 
 **Pass:** the process starts, creates a window, and the boot trace reaches the
 point where it would create the Direct3D device.
+
+**Progress (2026-12-10):** all 154 generated pages compile cleanly with Clang
+23 in 64 s (8 jobs, 85.6 MB of objects), against `runtime/xrc_rt.h` only.
+Linking is the open item: see the toolchain note in
+[feasibility.md](feasibility.md).
 
 ## Phase 2 - first frame
 

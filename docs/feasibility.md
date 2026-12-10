@@ -63,6 +63,23 @@ The x87 helpers are the same class the reference game folder handles; its
 `xrc.cfg` is the template for the format. They are not a coverage failure, they
 are the known hand-written layer.
 
+## Toolchain
+
+The translation compiles with any C99 compiler, but *linking* needs a Windows
+C runtime and import libraries. The Clang available here
+(`witch-time/deps/llvm`, LLVM 23) targets `x86_64-pc-windows-msvc` and ships no
+Windows SDK and no MinGW sysroot, so it can compile every page but cannot link
+an executable or reach `kernel32`/`d3d9`.
+
+Options, in order of preference:
+
+1. **LLVM-MinGW** (what the reference port and XRC's own examples assume):
+   `-target x86_64-w64-mingw32`, full import libraries, static runtime.
+2. MSVC Build Tools: `x86_64-pc-windows-msvc` plus the Windows SDK.
+
+The runtime's own headers use GCC inline assembly for `fs:`/`gs:` (TLS), which
+MinGW accepts and MSVC does not, so (1) is the intended path.
+
 ## P0 pass criteria
 
 1. A Ghidra function map exists for the whole `.text` range.
