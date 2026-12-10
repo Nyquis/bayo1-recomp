@@ -37,6 +37,32 @@ Details: [imports.md](imports.md), [imports-full.txt](imports-full.txt).
   the third-party FPS fix spends its effort on. Native timing fixes are Phase 5
   and are not free just because the code is now 64-bit.
 
+## P0 result (measured 2026-12-10)
+
+Ghidra 12.2, full auto-analysis of the unmodified executable (385 s):
+
+| Measurement | Value |
+|---|---|
+| Functions exported by Ghidra | 29,737 (599 thunks skipped) |
+| Further entry points found by XRC from calls and references | 11,729 |
+| **Total functions** | **41,466** |
+| Translated | 41,431 (99.9%) |
+| Need an override | 35 |
+| **Coverage** | **99.92%** |
+| Output pages | 154 files, 366.7 MB of C |
+| Second run | 0 pages rewritten (incremental) |
+
+The 35, and what happens to them:
+
+| Count | Kind | Handling |
+|---:|---|---|
+| 31 | MSVC CRT x87 helpers (`x87 args`, `x87 underflow`) | `x87_helper ADDR TAKES GIVES` in `xrc.cfg`, with C implementations beside it |
+| 4 | Data read as code (`decode` at `0x0069004e`, `0x0069006b`, `0x00706d63`, `0x00d026f0`) | `unreachable` in `overrides.tsv` once confirmed as data |
+
+The x87 helpers are the same class the reference game folder handles; its
+`xrc.cfg` is the template for the format. They are not a coverage failure, they
+are the known hand-written layer.
+
 ## P0 pass criteria
 
 1. A Ghidra function map exists for the whole `.text` range.

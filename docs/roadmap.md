@@ -5,7 +5,7 @@ only when the criteria are met.
 
 | Phase | Goal | Status |
 |---|---|---|
-| 0 | Feasibility: function map, XRC coverage, import ownership | not started |
+| 0 | Feasibility: function map, XRC coverage, import ownership | **passed** (99.92%) |
 | 1 | Boot: runtime skeleton, whole executable translated and linked | not started |
 | 2 | First frame: D3D9Ex + D3DX forwarding shim | not started |
 | 3 | Playable: input, audio, saves, movies, frame pacing | not started |
@@ -20,6 +20,14 @@ only when the criteria are met.
 - The audio path confirmed (CRI NcVoice to XAudio2_7).
 
 **Pass:** >=98% function coverage; every import owned; audio path named.
+
+**Result (2026-12-10): passed at 99.92%.** 41,466 functions, 35 needing
+overrides, every import owned, CRI NcVoice confirmed on XAudio2_7. The
+measurements are in [feasibility.md](feasibility.md).
+
+The 35 open items are Phase 1 work: 31 x87 CRT helpers that need
+`x87_helper` entries and C implementations, and 4 data ranges that XRC read as
+code.
 
 ## Phase 1 - boot
 
