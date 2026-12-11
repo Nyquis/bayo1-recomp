@@ -3283,6 +3283,10 @@ static LONG WINAPI fault_filter(EXCEPTION_POINTERS *ep) {
     HMODULE m = 0;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m))
         GetModuleFileNameA(m, path, sizeof path);
+    /* ExceptionInformation[1] is the address that was accessed: this is what
+     * separates "null base" from "truncated host pointer". */
+    if (ep->ExceptionRecord->NumberParameters > 1)
+        fprintf(stderr, "runtime: fault touched %p\n", (void *)ep->ExceptionRecord->ExceptionInformation[1]);
     fprintf(stderr, "runtime: fault %08x at %p in %s (base %p, rva %08llx)\n", (unsigned)ep->ExceptionRecord->ExceptionCode, a,
             path[0] ? path : "?", (void *)m, (unsigned long long)((uintptr_t)a - (uintptr_t)m));
     CONTEXT *ctx = ep->ContextRecord;

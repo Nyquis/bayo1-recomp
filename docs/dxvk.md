@@ -52,6 +52,25 @@ explained.
 behaviour here: the patch changes shader compilation, not swap-chain setup, so
 it was never likely to move this fault.
 
+**The async patch is obsolete and does not need to be tracked.** Its whole
+purpose was to stop shader compilation blocking the main thread, and current
+DXVK does that itself — 3.0 offloaded shader compilation to worker threads
+entirely, and 3.2.1's `dxvk.options`/`dxvk.conf` have no `enableAsync` entry at
+all. So upstream `main` (3.2.1 today) is the correct target, and the fork adds
+nothing.
+
+That also closes the version question. The code that faults is unchanged in
+current main: `D3D9SwapChainEx` still runs `CreatePresenter()` and then
+`CreateBackBuffers()`, and that function still ends with
+
+```cpp
+for (size_t i = 0; i < m_backBuffers.size(); i++)
+  images.push_back(m_backBuffers[i]->GetCommonTexture()->GetImage());
+```
+
+unguarded (line 878 in 3.2.1). Four versions spanning 2022 to 2026 fail at the
+same place for the same reason.
+
 3.2.1 is the one to target long term — it is current, its D3D9 backend has had
 four years of work since 1.10.3, and its fixes include buffer-upload handling
 aimed specifically at 32-bit D3D9 titles. But 1.10.3 is the only version that
@@ -93,10 +112,15 @@ d3d9.dll+0xddd0   mov rax, [rsi + 0x48]
 d3d9.dll+0xddd4   test byte [rax + 0x1c], 2
 ```
 
-with `rax` 0 and `rsi` = `0x76F194D0` — the low half of a heap pointer in the
-same allocation region as `rbx` (`0x0000024876F71FD0`). A host pointer truncated
-to 32 bits is the shape of the bug, but where the truncation happens is not yet
-established.
+with `rax` 0 and `rsi` = `0x76F194D0`. Recording what was actually touched
+(`ExceptionInformation[1]`) says the second instruction faults on
+**address `0x1C`**: `rax` was zero, so the load from `[rsi+0x48]` returned null
+and the flag test then dereferenced null + 0x1C. `rsi` itself is not a plausible
+object pointer — it is the low half of a heap pointer in the same allocation
+region as `rbx`, so the object pointer reaches that code truncated to 32 bits.
+
+`d3d9.deferSurfaceCreation` True and False both fail at the same `0x1C`, so the
+fault is not in the deferred-first-present path either.
 
 ## Two real bugs this exercise found
 
