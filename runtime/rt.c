@@ -80,6 +80,15 @@ static CRITICAL_SECTION g_cs_lock;
 static u32 xrc_guest_heap = 0x20000000u;
 static u32 g_last_error;
 
+/* ExitProcess takes the loader lock, and DXVK has threads of its own: a fatal
+ * path that calls it can deadlock instead of exiting, which makes every later
+ * failure look like "still running". Fatal paths terminate the process. */
+static void fatal_exit(unsigned code) {
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), code);
+    for (;;) Sleep(1000);
+}
+
 static void *galloc(u32 n) {
     EnterCriticalSection(&g_heap_lock);
     u32 a = xrc_guest_heap;
@@ -597,7 +606,7 @@ static u32 d3d_wrap(u32 kind, void *host, u32 vtable) {
     unsigned i;
     if (g_d3d_nfree) i = g_d3d_free[--g_d3d_nfree];
     else if (g_d3d_n < D3D_MAX) i = g_d3d_n++;
-    else { fprintf(stderr, "runtime: D3D object table full\n"); ExitProcess(6); }
+    else { fprintf(stderr, "runtime: D3D object table full\n"); fatal_exit(6); }
     g_d3d[i].guest = g;
     g_d3d[i].kind = kind;
     g_d3d[i].host = host;
@@ -819,7 +828,7 @@ static void buffer_method(XCtx *c) {
     default:
         fprintf(stderr, "runtime: ID3DXBuffer slot %u not implemented\n", slot);
         fflush(stderr);
-        ExitProcess(6);
+        fatal_exit(6);
     }
 }
 
@@ -1053,7 +1062,7 @@ static void res_method(XCtx *c) {
         fprintf(stderr, "runtime: %s slot %u (%s) on object %08x, which is not ours\n",
                 d3d_res[i].iface, slot, slot < d3d_res[i].count ? d3d_res[i].names[slot] : "?", self);
         fflush(stderr);
-        ExitProcess(6);
+        fatal_exit(6);
     }
     void *h = o->host;
 
@@ -1239,7 +1248,7 @@ static void d3d9_method(XCtx *c) {
         fprintf(stderr, "runtime: IDirect3D9Ex slot %u (%s) needs marshalling\n", slot,
                 slot < D3D9_SLOT_COUNT ? d3d9_names[slot] : "?");
         fflush(stderr);
-        ExitProcess(6);
+        fatal_exit(6);
     }
 }
 
@@ -1506,7 +1515,7 @@ static void dev_method(XCtx *c) {
         fprintf(stderr, "runtime: IDirect3DDevice9Ex slot %u (%s) needs marshalling\n", slot,
                 slot < DEV_SLOT_COUNT ? dev_names[slot] : "?");
         fflush(stderr);
-        ExitProcess(6);
+        fatal_exit(6);
     }
 }
 
@@ -1660,7 +1669,7 @@ static void ct_method(XCtx *c) {
     default:
         fprintf(stderr, "runtime: ID3DXConstantTable slot %u not implemented\n", slot);
         fflush(stderr);
-        ExitProcess(6);
+        fatal_exit(6);
     }
 }
 
@@ -2981,16 +2990,16 @@ static void imp__localtime64_s(XCtx *c) {
 }
 static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
-static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
-    { u32 sp = c->esp + 4; int shown = 0;
-      for (int i = 0; i < 64 && sp < 0x00f00000u && shown < 16; i++, sp += 4) {
-          u32 v = *(u32 *)(xrc_mem + sp);
-          if (v >= 0x00401000u && v < 0x00d9b84eu) { fprintf(stderr, "   stack %08x: %08x\n", sp, v); shown++; }
-      } }
-    dump_ring();
-    { unsigned st = imp_ring_n > 4096 ? imp_ring_n - 4096 : 0; fprintf(stderr, "runtime: last imports (name -> eax):\n"); for (unsigned i = st; i < imp_ring_n && i < st + 4096; i++) { unsigned k = i % 4096; fprintf(stderr, "   %s -> %08x\n", imp_name[imp_ring[k].idx], imp_ring[k].ret); } }
-    fflush(stderr); ExitProcess(arg_i(c, 0)); }
-
+static void imp_exit(XCtx *c) {
+    fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
+    /* The ring holds four thousand entries; dumping all of them buries
+     * everything else. The tail is what matters. */
+    unsigned have = imp_ring_n < 40u ? imp_ring_n : 40u;
+    fprintf(stderr, "runtime: last imports (%u of %u):\n", have, imp_ring_n);
+    for (unsigned i = imp_ring_n - have; i < imp_ring_n; i++)
+        fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
+    fatal_exit(arg_i(c, 0));
+}
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 
 /* ---- progress watchdog (XRC_WATCH=1) ----
@@ -3459,8 +3468,7 @@ void xrc_bad_return(XCtx *c, u32 t) {
     unsigned have = imp_ring_n < 12u ? imp_ring_n : 12u;
     for (unsigned i = imp_ring_n - have; i < imp_ring_n; i++)
         fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
-    fflush(stderr);
-    ExitProcess(4);
+    fatal_exit(4);
 }
 void xrc_stack_bad(XCtx *c, u32 t, u32 esp, u32 want) { (void)c; (void)esp; die("stack unbalanced after a call to %08x", t); }
 void xrc_ud(XCtx *c, u32 a) { (void)c; die("undefined or privileged instruction at %08x", a); }
@@ -3473,8 +3481,7 @@ static void die(const char *what, unsigned long long value) {
     fprintf(stderr, "runtime: ");
     fprintf(stderr, what, value);
     fprintf(stderr, "\n");
-    fflush(stderr);
-    ExitProcess(4);
+    fatal_exit(4);
 }
 
 /* ---- loading ---- */
