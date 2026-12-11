@@ -277,7 +277,7 @@ static void imp_CoTaskMemFree(XCtx *c) { ret_std(c, 4); }
 static void imp_SetWindowPos(XCtx *c) { c->eax = 1; ret_std(c, 28); }
 static void imp_ShowWindow(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_UpdateWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_CreateWindowExA(XCtx *c) { ensure_window(); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
+static void imp_CreateWindowExA(XCtx *c) { ensure_window(); fprintf(stderr, "runtime: CreateWindowExA -> host %p, guest %08x\n", (void *)g_hwnd, g_hwnd ? g_guest_hwnd : 0); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
 static void imp_RegisterClassExA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }
 static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
@@ -285,6 +285,7 @@ static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_GetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_SetWindowTextA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_PeekMessageA(XCtx *c) {
+    static u32 peeks;
     MSG m;
     ensure_window();
     if (g_hwnd && PeekMessageW(&m, g_hwnd, 0, 0, PM_REMOVE)) {
@@ -886,7 +887,13 @@ static void imp__localtime64_s(XCtx *c) {
 }
 static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
-static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp)); fflush(stderr); ExitProcess(arg_i(c, 0)); }
+static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
+    { u32 sp = c->esp + 4; int shown = 0;
+      for (int i = 0; i < 64 && sp < 0x00f00000u && shown < 16; i++, sp += 4) {
+          u32 v = *(u32 *)(xrc_mem + sp);
+          if (v >= 0x00401000u && v < 0x00d9b84eu) { fprintf(stderr, "   stack %08x: %08x\n", sp, v); shown++; }
+      } }
+    fflush(stderr); ExitProcess(arg_i(c, 0)); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
@@ -1127,7 +1134,7 @@ static int trace_on(void) {
 }
 
 void xrc_dispatch(XCtx *c, u32 t) {
-    if (trace_on() && trace_n < 1000) {
+    if (trace_on() && trace_n < 20000) {
         if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
         trace_n++;
     }
