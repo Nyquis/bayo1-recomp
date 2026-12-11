@@ -468,9 +468,11 @@ static void vtb_this1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
 static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
-/* returns 0 and pops one argument (plus this): the esp trace showed a four-byte
- * leak per call on a slot the fake interface answered with zero0 */
-static void vtb_zero1(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+/* returns 0 and pops one *stack* argument. The call site is `mov ecx,[obj];
+ * push edi; call [vtbl+0x20]` - a thiscall, so `this` is in ecx and only one
+ * word is on the stack. Popping 8 here instead of 4 is what made the guest
+ * stack grow by four bytes on every pass of the loop at 0x00c77320. */
+static void vtb_zero1(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -3464,7 +3466,7 @@ static int trace_on(void) {
 static struct { u32 t, esp, ea; } g_etrace[8192];
 static unsigned g_en;
 void xrc_dispatch(XCtx *c, u32 t) {
-    g_etrace[g_en % 8192].t = t; g_etrace[g_en % 8192].esp = c->esp; g_etrace[g_en % 8192].ea = c->eax; g_en++;
+    g_etrace[g_en % 8192].t = t; g_etrace[g_en % 8192].esp = c->esp; g_etrace[g_en % 8192].ea = *(u32 *)(xrc_mem + c->esp); g_en++;
     if (trace_on() && trace_n < 20000) {
         if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
         trace_n++;
@@ -3569,7 +3571,7 @@ void xrc_bad_return(XCtx *c, u32 t) {
         for (unsigned i = g_en; i-- > 0 && shown < 24; ) {
             u32 e = g_etrace[i % 8192].esp;
             if (e < 0x00e00000u || e >= 0x00f00000u) continue;
-            fprintf(stderr, "runtime:   %08x esp %08x eax %08x\n",
+            fprintf(stderr, "runtime:   %08x esp %08x from %08x\n",
                     g_etrace[i % 8192].t, e, g_etrace[i % 8192].ea);
             shown++;
         }
