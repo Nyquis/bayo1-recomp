@@ -119,8 +119,25 @@ runtime: D3DXGetShaderConstantTable -> 00000000
 runtime: import not implemented: d3dx9_43.dll!D3DXCreateTexture
 ```
 
-Next: `D3DXCreateTexture` and `D3DXCreateTextureFromFileInMemoryEx` (the game's
-texture loader), then the D3DX matrix helpers. All forwarding work now.
+`D3DXCreateTexture`, `D3DXCreateCubeTexture`,
+`D3DXCreateTextureFromFileInMemoryEx` and
+`D3DXCreateCubeTextureFromFileInMemoryEx` are implemented: device translated,
+source bytes rebound into guest memory, returned interface wrapped. One thing
+learned: the game passes its **own** device wrapper to D3DX, not the object this
+runtime returned, so the device is resolved by falling back to the live device -
+the same rule the vtable dispatchers already followed.
+
+The run now stops on a return-address check just after the texture work:
+
+```
+runtime: call to 00cf2330 returned to 00000000, expected 00000000
+```
+
+Both addresses are zero, so the callee's own `ret` popped a zero - something is
+pushing a null return address, or a call is being made with the stack already
+misaligned by one pop. The first thing to check is the arity of each D3DX import
+that ran before it (`WINAPI`, so the callee pops): `D3DXCreateTexture` is eight
+parameters, the two `FromFileInMemoryEx` fifteen and fourteen.
 ## Tools that now exist
 
 - **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,

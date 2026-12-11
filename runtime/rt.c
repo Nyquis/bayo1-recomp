@@ -1786,6 +1786,103 @@ static void imp_RegisterClassExA(XCtx *c) { u32 p = arg_i(c, 0); if (p) g_wndpro
  * defines are not, because D3DXMACRO carries two pointers and the guest's are
  * 32-bit. */
 static HMODULE g_d3dx;
+
+/* ---- D3DX texture creation ----
+ * The game's texture loader is D3DX, not raw surfaces, so this is where the
+ * frame's textures actually come from. Every one of these takes the device (an
+ * interface to translate), a pointer to source bytes in guest memory (to
+ * rebase), and hands back an interface (to wrap). */
+static void *d3dx_proc(const char *name) {
+    if (!g_d3dx) g_d3dx = LoadLibraryA("d3dx9_43.dll");
+    return g_d3dx ? (void *)GetProcAddress(g_d3dx, name) : 0;
+}
+
+/* D3DX takes the device like any other argument, and the game passes its own
+ * wrapper object rather than the one this runtime handed it - the same thing it
+ * does for vtable calls, which is why those fall back to the live device too. */
+static IDirect3DDevice9 *dx_dev(XCtx *c, int i) {
+    IDirect3DDevice9 *d = (IDirect3DDevice9 *)d3d_host_of(arg_i(c, i));
+    if (!d) {
+        D3DEntry *e = d3d_any(D3DK_DEV);
+        d = e ? (IDirect3DDevice9 *)e->host : 0;
+    }
+    return d;
+}
+
+static void imp_D3DXCreateTexture(XCtx *c) {
+    typedef HRESULT (WINAPI *fn_t)(IDirect3DDevice9 *, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9 **);
+    static fn_t fn;
+    if (!fn) fn = (fn_t)d3dx_proc("D3DXCreateTexture");
+    IDirect3DTexture9 *t = 0;
+    HRESULT hr = fn ? fn(dx_dev(c, 0), (UINT)arg_i(c, 1), (UINT)arg_i(c, 2), (UINT)arg_i(c, 3),
+                        (DWORD)arg_i(c, 4), (D3DFORMAT)arg_i(c, 5), (D3DPOOL)arg_i(c, 6),
+                        arg_i(c, 7) ? &t : 0) : E_FAIL;
+    if (SUCCEEDED(hr) && arg_i(c, 7)) WRAP_OUT(arg_i(c, 7), t, IF_TEX);
+    c->eax = (u32)hr;
+    ret_std(c, 32);
+}
+
+static void imp_D3DXCreateCubeTexture(XCtx *c) {
+    typedef HRESULT (WINAPI *fn_t)(IDirect3DDevice9 *, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DCubeTexture9 **);
+    static fn_t fn;
+    if (!fn) fn = (fn_t)d3dx_proc("D3DXCreateCubeTexture");
+    IDirect3DCubeTexture9 *t = 0;
+    HRESULT hr = fn ? fn(dx_dev(c, 0), (UINT)arg_i(c, 1), (UINT)arg_i(c, 2), (DWORD)arg_i(c, 3),
+                        (D3DFORMAT)arg_i(c, 4), (D3DPOOL)arg_i(c, 5), arg_i(c, 6) ? &t : 0) : E_FAIL;
+    if (SUCCEEDED(hr) && arg_i(c, 6)) WRAP_OUT(arg_i(c, 6), t, IF_CUBE);
+    c->eax = (u32)hr;
+    ret_std(c, 28);
+}
+
+/* The real loader: an image already in memory, decoded by D3DX. */
+static void imp_D3DXCreateTextureFromFileInMemoryEx(XCtx *c) {
+    typedef HRESULT (WINAPI *fn_t)(IDirect3DDevice9 *, const void *, UINT, UINT, UINT, UINT, DWORD,
+                                   D3DFORMAT, D3DPOOL, DWORD, DWORD, D3DCOLOR, D3DXIMAGE_INFO *,
+                                   PALETTEENTRY *, IDirect3DTexture9 **);
+    static fn_t fn;
+    if (!fn) fn = (fn_t)d3dx_proc("D3DXCreateTextureFromFileInMemoryEx");
+    IDirect3DTexture9 *t = 0;
+    HRESULT hr = E_FAIL;
+    if (fn) {
+        hr = fn(dx_dev(c, 0),
+                arg_i(c, 1) ? (const void *)(xrc_mem + arg_i(c, 1)) : 0, (UINT)arg_i(c, 2),
+                (UINT)arg_i(c, 3), (UINT)arg_i(c, 4), (UINT)arg_i(c, 5), (DWORD)arg_i(c, 6),
+                (D3DFORMAT)arg_i(c, 7), (D3DPOOL)arg_i(c, 8), (DWORD)arg_i(c, 9), (DWORD)arg_i(c, 10),
+                (D3DCOLOR)arg_i(c, 11),
+                arg_i(c, 12) ? (D3DXIMAGE_INFO *)(xrc_mem + arg_i(c, 12)) : 0,
+                arg_i(c, 13) ? (PALETTEENTRY *)(xrc_mem + arg_i(c, 13)) : 0,
+                arg_i(c, 14) ? &t : 0);
+    }
+    static unsigned n;
+    if (n++ < 6) fprintf(stderr, "runtime: D3DXCreateTextureFromFileInMemoryEx(%u bytes) -> %08x\n", arg_i(c, 2), (unsigned)hr);
+    if (SUCCEEDED(hr) && arg_i(c, 14)) WRAP_OUT(arg_i(c, 14), t, IF_TEX);
+    c->eax = (u32)hr;
+    ret_std(c, 60);
+}
+
+static void imp_D3DXCreateCubeTextureFromFileInMemoryEx(XCtx *c) {
+    typedef HRESULT (WINAPI *fn_t)(IDirect3DDevice9 *, const void *, UINT, UINT, UINT, DWORD,
+                                   D3DFORMAT, D3DPOOL, DWORD, DWORD, D3DCOLOR, D3DXIMAGE_INFO *,
+                                   PALETTEENTRY *, IDirect3DCubeTexture9 **);
+    static fn_t fn;
+    if (!fn) fn = (fn_t)d3dx_proc("D3DXCreateCubeTextureFromFileInMemoryEx");
+    IDirect3DCubeTexture9 *t = 0;
+    HRESULT hr = E_FAIL;
+    if (fn) {
+        hr = fn(dx_dev(c, 0),
+                arg_i(c, 1) ? (const void *)(xrc_mem + arg_i(c, 1)) : 0, (UINT)arg_i(c, 2),
+                (UINT)arg_i(c, 3), (UINT)arg_i(c, 4), (DWORD)arg_i(c, 5),
+                (D3DFORMAT)arg_i(c, 6), (D3DPOOL)arg_i(c, 7), (DWORD)arg_i(c, 8), (DWORD)arg_i(c, 9),
+                (D3DCOLOR)arg_i(c, 10),
+                arg_i(c, 11) ? (D3DXIMAGE_INFO *)(xrc_mem + arg_i(c, 11)) : 0,
+                arg_i(c, 12) ? (PALETTEENTRY *)(xrc_mem + arg_i(c, 12)) : 0,
+                arg_i(c, 13) ? &t : 0);
+    }
+    if (SUCCEEDED(hr) && arg_i(c, 13)) WRAP_OUT(arg_i(c, 13), t, IF_CUBE);
+    c->eax = (u32)hr;
+    ret_std(c, 56);
+}
+
 typedef HRESULT (WINAPI *D3DXCompile_t)(const char *, UINT, const D3DXMACRO *, ID3DXInclude *,
                                         const char *, const char *, DWORD,
                                         ID3DXBuffer **, ID3DXBuffer **, ID3DXConstantTable **);
@@ -2985,7 +3082,10 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!Sleep", imp_Sleep},
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
     {"d3d9.dll!Direct3DCreate9Ex", imp_Direct3DCreate9Ex},
-    {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
+    {"d3dx9_43.dll!D3DXCreateTexture", imp_D3DXCreateTexture},
+    {"d3dx9_43.dll!D3DXCreateCubeTexture", imp_D3DXCreateCubeTexture},
+    {"d3dx9_43.dll!D3DXCreateTextureFromFileInMemoryEx", imp_D3DXCreateTextureFromFileInMemoryEx},
+    {"d3dx9_43.dll!D3DXCreateCubeTextureFromFileInMemoryEx", imp_D3DXCreateCubeTextureFromFileInMemoryEx},    {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
     {"d3dx9_43.dll!D3DXGetShaderConstantTable", imp_D3DXGetShaderConstantTable},
     {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
     {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
