@@ -269,12 +269,13 @@ static u32 g_co_init;
  * the guest stack balanced. */
 #define VTB_BASE 0xfe000000u
 #define VTB_STRIDE 16u
-#define VTB_MAX 64u
+#define VTB_MAX 256u
 
 static void (*vtb_fn[VTB_MAX])(XCtx *);
 static unsigned vtb_n;
 
 static u32 vtb_add(void (*fn)(XCtx *)) {
+    if (vtb_n >= VTB_MAX) { fprintf(stderr, "runtime: vtable stub overflow\n"); ExitProcess(5); }
     u32 i = vtb_n++;
     vtb_fn[i] = fn;
     return VTB_BASE + i * VTB_STRIDE;
@@ -1261,6 +1262,15 @@ static void (*lookup_import(const char *name))(XCtx *) {
  * xrc can leave a function untranslated and let the runtime supply it. Logging
  * is the first candidate: building the game's std::ostream needs MSVC's whole
  * iostream object model, and nothing else in startup depends on the log. */
+/* Window-class registration, supplied natively. The host window already exists
+ * with the runtime's own class; the game only needs its side effect: the
+ * module handle the class was registered with, at 0x05BB961C. */
+static void manual_register_class(XCtx *c) {
+    *(u32 *)(xrc_mem + 0x05bb961cu) = 0x00400000u;
+    c->eax = 1;
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
 /* Time init, supplied natively: xrc inlined 0x00C78090 into its caller and the
  * inlined copy left an argument on the guest stack. The globals are the ones
  * the decompilation names: 0x05BCFC08 (done), 0x05BCFC00 (frequency),
@@ -1296,6 +1306,7 @@ static const struct { u32 addr; void (*fn)(XCtx *); const char *why; } manual_fn
     {0x00413750u, manual_skip_log, "logging setup (std::ostream) skipped"},
     {0x00c77fd0u, manual_ok, "Steam init replaced: no Steamworks yet"},
     {0x00c78090u, manual_time_init, "time init supplied natively"},
+    {0x00c57040u, manual_register_class, "window class registration supplied natively"},
 };
 static unsigned trace_n;
 static int trace_on(void) {
