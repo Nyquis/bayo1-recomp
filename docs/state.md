@@ -144,13 +144,31 @@ was measured rather than assumed:
 
 ## Known gaps
 
-- The run stalls after a few presents while it streams assets; a long run
-  should be checked to confirm the frame loop continues.
+- **The render loop runs but submits nothing.** After the first three presents
+  the game enters its OTG manager loop (`D3DPERF` markers "Reset OT Mapping",
+  "Update", "Draw"), sets device state and creates about two thousand
+  `D3DQUERYTYPE_EVENT` (type 9) queries per tick — but never calls a `Draw*`,
+  `EndScene`, device `Present` or swap-chain `Present`. That is the black
+  window: the loop is alive, the frame is neither drawn nor presented. The
+  query creations are the strongest lead; nothing ever calls a query method.
 - Input is answered but not read: DirectInput reports a connected device with
   no keys, XInput reports no pad.
 - Audio is not implemented; the game tolerates the interface but emits nothing.
 - Saves: the registry layer reads nothing, so the game starts from defaults.
   Writing has not been exercised (the file layer only reads).
+
+## Diagnostics worth keeping
+
+- `XRC_WATCH=1` prints, every 3 s: import counts and the hottest imports, the
+  main thread's `eip`/`esp` with its last dispatches (imports resolved by
+  name), and the top device and query slots since the previous tick. It also
+  names the handle of every `WaitForSingleObject(INFINITE)` and every
+  `CreateSemaphore`/`ReleaseSemaphore`.
+- `XRC_DEBUG=1` prints the device slot name for the first 200 device calls and
+  the first file opens.
+- `XRC_STUBINFO=1` prints the stub index of `0xFE000370` and the global stub
+  base of each fake table.
+
 
 ## Tools that now exist
 
