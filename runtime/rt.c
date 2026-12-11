@@ -543,7 +543,7 @@ static int g_watch;
 static void imp_Direct3DCreate9Ex(XCtx *c) {
     fprintf(stderr, "runtime: Direct3DCreate9Ex(%08x) reached\n", arg_i(c, 0));
     c->eax = 0x8876086cu; /* D3DERR_INVALIDCALL */
-    ret_std(c, 4);
+    ret_std(c, 8);
 }
 static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
@@ -967,20 +967,36 @@ static void imp_CreateFileA(XCtx *c) {
 static void imp_ReadFile(XCtx *c) {
     HANDLE h = fh_get(arg_i(c, 0));
     DWORD got = 0;
-    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pgot = arg_i(c, 4);
+    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pgot = arg_i(c, 3);
     if (!h) { c->eax = 0; if (pgot) *(u32 *)(xrc_mem + pgot) = 0; g_last_error = 6; ret_std(c, 20); return; }
     c->eax = ReadFile(h, xrc_mem + buf, n, &got, 0) ? 1 : 0;
     if (!c->eax) g_last_error = (u32)GetLastError();
     if (pgot) *(u32 *)(xrc_mem + pgot) = got;
     g_read_bytes += got;
-    static unsigned rb; if (dbg() && rb++ < 10) fprintf(stderr, "runtime: ReadFile buf %08x len %u got %u\n", buf, n, got);
+    static unsigned rb;
+    if (dbg() && rb++ < 8) {
+        /* Walk to the state machine at 0x00CD291D and take its stream pointer
+         * from the frame of its caller, 0x00CD2C03 (param_1 at [ebp+8]). */
+        u32 f = c->ebp;
+        for (int i = 0; i < 4 && f; i++) f = *(u32 *)(xrc_mem + f);
+        u32 s = f ? *(u32 *)(xrc_mem + f + 8) : 0;
+        fprintf(stderr, "runtime: read %u: stream %08x", rb, s);
+        if (s) {
+            for (int o = 0x10; o <= 0x20; o += 4) fprintf(stderr, " +%02x=%08x", o, *(u32 *)(xrc_mem + s + o));
+            for (int o = 0x40; o <= 0x64; o += 4) fprintf(stderr, " +%02x=%08x", o, *(u32 *)(xrc_mem + s + o));
+            fprintf(stderr, " 67=%02x 6a=%02x", *(u8 *)(xrc_mem + s + 0x67), *(u8 *)(xrc_mem + s + 0x6a));
+            u32 fl = *(u32 *)(xrc_mem + s + 4);
+            fprintf(stderr, " file %08x +10=%08x +14=%08x", fl, fl ? *(u32 *)(xrc_mem + fl + 0x10) : 0, fl ? *(u32 *)(xrc_mem + fl + 0x14) : 0);
+        }
+        fprintf(stderr, " buf %08x len %u got %u\n", buf, n, got);
+    }
     ret_std(c, 20);
 }
 
 static void imp_WriteFile(XCtx *c) {
     HANDLE h = fh_get(arg_i(c, 0));
     DWORD put = 0;
-    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pput = arg_i(c, 4);
+    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pput = arg_i(c, 3);
     if (!h) { c->eax = 0; if (pput) *(u32 *)(xrc_mem + pput) = 0; g_last_error = 6; ret_std(c, 20); return; }
     c->eax = WriteFile(h, xrc_mem + buf, n, &put, 0) ? 1 : 0;
     if (!c->eax) g_last_error = (u32)GetLastError();
@@ -1373,6 +1389,29 @@ static void imp_strtol(XCtx *c) { c->eax = (u32)strtol((const char *)(xrc_mem + 
 static void imp_strstr(XCtx *c) { const char *r = strstr((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
 static void imp__stricmp(XCtx *c) { c->eax = (u32)_stricmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
 static void imp__strnicmp(XCtx *c) { c->eax = (u32)_strnicmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
+/* ---- C runtime math ----
+ * Doubles are passed on the cdecl stack and returned in st(0), which the call
+ * site reads back into its x87 local. The _CI* helpers are the compiler's
+ * single-precision intrinsics: their arguments arrive in st(0)/st(1), which the
+ * call site marshals into fa[], and the result is a float. */
+static double darg(XCtx *c, int i) { double d; memcpy(&d, xrc_mem + c->esp + 4 + 8 * (unsigned)i, 8); return d; }
+static void ret_d(XCtx *c, double v) { c->st0 = v; ret_cdecl(c); }
+
+static void imp_pow(XCtx *c) { ret_d(c, pow(darg(c, 0), darg(c, 1))); }
+static void imp_atan2(XCtx *c) { ret_d(c, atan2(darg(c, 0), darg(c, 1))); }
+static void imp_sin(XCtx *c) { ret_d(c, sin(darg(c, 0))); }
+static void imp_cos(XCtx *c) { ret_d(c, cos(darg(c, 0))); }
+static void imp_tan(XCtx *c) { ret_d(c, tan(darg(c, 0))); }
+static void imp_acos(XCtx *c) { ret_d(c, acos(darg(c, 0))); }
+static void imp_log(XCtx *c) { ret_d(c, log(darg(c, 0))); }
+static void imp_log10(XCtx *c) { ret_d(c, log10(darg(c, 0))); }
+static void imp_exp(XCtx *c) { ret_d(c, exp(darg(c, 0))); }
+static void imp_sqrt(XCtx *c) { ret_d(c, sqrt(darg(c, 0))); }
+static void imp_ceil(XCtx *c) { ret_d(c, ceil(darg(c, 0))); }
+
+static void imp_CIpow(XCtx *c) { c->st0 = (double)(float)pow(c->fa[0], c->fa[1]); ret_cdecl(c); }
+static void imp_CIcos(XCtx *c) { c->st0 = (double)(float)cos(c->fa[0]); ret_cdecl(c); }
+static void imp_CIfmod(XCtx *c) { c->st0 = (double)(float)fmod(c->fa[0], c->fa[1]); ret_cdecl(c); }
 static void imp_toupper(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'a' && ch <= 'z') ? ch - 32 : ch; ret_cdecl(c); }
 static void imp_tolower(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'A' && ch <= 'Z') ? ch + 32 : ch; ret_cdecl(c); }
 
@@ -1763,6 +1802,20 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_onexit", imp__onexit},
     {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
+    {"MSVCR100.dll!pow", imp_pow},
+    {"MSVCR100.dll!atan2", imp_atan2},
+    {"MSVCR100.dll!sin", imp_sin},
+    {"MSVCR100.dll!cos", imp_cos},
+    {"MSVCR100.dll!tan", imp_tan},
+    {"MSVCR100.dll!acos", imp_acos},
+    {"MSVCR100.dll!log", imp_log},
+    {"MSVCR100.dll!log10", imp_log10},
+    {"MSVCR100.dll!exp", imp_exp},
+    {"MSVCR100.dll!sqrt", imp_sqrt},
+    {"MSVCR100.dll!ceil", imp_ceil},
+    {"MSVCR100.dll!_CIpow", imp_CIpow},
+    {"MSVCR100.dll!_CIcos", imp_CIcos},
+    {"MSVCR100.dll!_CIfmod", imp_CIfmod},
     {"MSVCR100.dll!_beginthreadex", imp__beginthreadex},
     {"MSVCR100.dll!_beginthread", imp__beginthread},
     {"MSVCR100.dll!_endthreadex", imp__endthreadex},
@@ -1872,11 +1925,33 @@ static void manual_skip_log(XCtx *c) {
     c->esp += 4;
 }
 
+/* __ftol2_sse: pop x87 st(0), truncate to int, return it in eax. VC9 emits this
+ * for every float-to-int conversion and Ghidra never made it a function, so the
+ * call arrived at the dispatcher with nothing to run. The call sites marshal the
+ * x87 value into fa[0]. */
+static void manual_ftol2(XCtx *c) {
+    c->eax = (u32)(s32)c->fa[0];
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
+
+/* The same helper's slow path, called directly where the compiler emits the
+ * full int64 conversion: the result comes back in edx:eax. */
+static void manual_ftol2_64(XCtx *c) {
+    s64 v = (s64)c->fa[0];
+    c->eax = (u32)v;
+    c->edx = (u32)((u64)v >> 32);
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
+
 static const struct { u32 addr; void (*fn)(XCtx *); const char *why; } manual_fns[] = {
     {0x00413750u, manual_skip_log, "logging setup (std::ostream) skipped"},
     {0x00c77fd0u, manual_ok, "Steam init replaced: no Steamworks yet"},
     {0x00c78090u, manual_time_init, "time init supplied natively"},
     {0x00c57040u, manual_register_class, "window class registration supplied natively"},
+    {0x00d77e30u, manual_ftol2, "__ftol2: x87 st(0) -> int, a compiler helper Ghidra never promoted"},
+    {0x00d77e66u, manual_ftol2_64, "__ftol2 slow path: x87 st(0) -> int64 in edx:eax"},
 };
 static unsigned trace_n;
 static int trace_on(void) {

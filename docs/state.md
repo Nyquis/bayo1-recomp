@@ -5,17 +5,19 @@ transcript. Update this file at the end of every working session.
 
 ## Status
 
-Phase 1 (boot) is done: the game opens its own window, shows it, starts and
-joins its twelve-worker thread pool, mounts `data/data00_jp.cpk` and runs its
-own CDK job queue. It does not reach `Direct3DCreate9Ex` yet.
+Phase 1 (boot) is **done**. The game opens its own window, starts and joins its
+twelve-worker pool, mounts `data/data00_jp.cpk`, boots its engine subsystems and
+reaches the renderer:
 
 ```
 runtime: CreateWindowExA -> host 00000000960C60, guest 00010001
-runtime: thread 0004000c started at 00c63300 ...
-runtime: cwd -> "...\Bayonetta\data\" (ok)
-runtime: FindFirstFileA "...\data\*" -> .
 runtime: CreateFileA "...\data\data00_jp.cpk" -> ok
+runtime: Direct3DCreate9Ex(00000020) reached
 ```
+
+Phase 2 (the device) is the current work: `Direct3DCreate9Ex` returns
+`D3DERR_INVALIDCALL` from the stub, so the game cannot create the device and
+never presents a frame.
 
 ## What works
 
@@ -31,44 +33,31 @@ runtime: CreateFileA "...\data\data00_jp.cpk" -> ok
     `SetFilePointer`, `GetFileSize`, `GetFileType`, `FlushFileBuffers`,
     `DeleteFileA`, `MoveFileA`, `CreateDirectoryA`, `GetFileAttributesA`,
     `FindFirstFileA`/`FindNextFileA`/`FindClose`, `Set`/`GetCurrentDirectoryA`.
-    Guest paths *are* host paths; nothing is copied or virtualised yet.
   - `GetModuleFileNameA` reports the real path passed on the command line, so
     the game resolves its own directory, `data/`, and the save folder itself.
-  - printf family (incl. `vsprintf_s`, `vswprintf_s`), secure CRT, `wcs*`,
-    C++ construction, COM stubs, Steam (deliberately offline), time, window and
-    message pump.
+  - printf family (incl. `vsprintf_s`, `vswprintf_s`), the C math family
+    (double on the cdecl stack -> `st(0)`; `_CI*` singles via `fa[]`), secure
+    CRT, `wcs*`, C++ construction, COM stubs, Steam (deliberately offline),
+    time, window and message pump.
+
+## Compiler helpers the runtime supplies
+
+Ghidra never promoted some VC9 runtime helpers to functions, so a call to one
+arrives at the dispatcher with nothing to run. They are `manual` entries in
+`runtime/rt.c` (`manual_fns`), not in the override file, because that needs no
+retranslation:
+
+| address | what |
+|---|---|
+| `0x00D77E30` | `__ftol2_sse`: x87 `st(0)` -> int in `eax` (via `fa[0]`) |
+| `0x00D77E66` | the same helper's int64 slow path, edx:eax |
 
 ## The current blocker
 
-The CPK mount never finishes. The job queue at `0x00CD8A63` pops the same read
-job forever, and each pass reads 2048 bytes from **offset 0** of
-`data00_jp.cpk`:
-
-```
-SetFilePointer dist 0 method 0 -> pos 0
-ReadFile 2048 -> 2048        (from 00cd86a3, caller 00cd644a)
-```
-
-Call chain, established from the guest frame pointer at the `ReadFile` call:
-
-```
-00cd8a63  job queue pop/call/complete
-00cd1717  job body
-00cd2c2f  stream state machine (5 states)
-00cd29ff  state 2 - issue chunked read
-00cd28f5  direct vs decoded read
-00cd6411  handle->read  ([handle+0x18])
-00cd862d  seek + ReadFile, returns the byte count
-```
-
-`FUN_00cd291d` advances the stream position (`esi[0x15] += bytes`) only in its
-completion branch, which runs when `FUN_00cd6450` says the read is done and
-`FUN_00cd648f` returns the transferred count. The position stays 0 across
-millions of iterations, so the completion branch is not being taken — or the
-stream object is rebuilt every pass. Both are cheap to distinguish: log
-`FUN_00cd6450` / `FUN_00cd648f` results, or the identity of `esi` at
-`0x00CD2C03`.
-
+`IDirect3D9Ex` and `IDirect3DDevice9Ex` do not exist. `Direct3DCreate9Ex` has to
+return a real object: a COM interface whose vtable the guest can call, with every
+method marshalled onto the host's 64-bit `d3d9.dll` (DXVK). Until then the game
+gets `D3DERR_INVALIDCALL` and carries on without a device.
 ## Tools that now exist
 
 - **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,
