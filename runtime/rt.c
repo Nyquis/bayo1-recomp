@@ -290,7 +290,10 @@ static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
  * It only needs a user object at this point: vtable slot 2 (+0x08) is
  * GetSteamID, which returns an 8-byte id through the caller's buffer. */
-static u32 g_steam_user;
+static u32 g_steam_user, g_steam_client, g_fake_iface;
+
+static void vtb_iface2(XCtx *c) { c->eax = g_fake_iface; ret_std(c, 8); }
+static void vtb_iface3(XCtx *c) { c->eax = g_fake_iface; ret_std(c, 12); }
 static u64 g_steamid = 0x01100001000707F6ull;   /* AppID 460790, the Steam build's */
 
 static void vtb_steamid(XCtx *c) {
@@ -318,11 +321,31 @@ static void build_vtables(void) {
     for (int i = 0; i < 15; i++) *(u32 *)(xrc_mem + ios + i * 4) = *(u32 *)(xrc_mem + sb + i * 4);
     g_vt_ios = ios;
 
+    /* ISteamUser: slot 2 is GetSteamID. */
     u32 svt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
     for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + svt + i * 4) = vtb_add(i == 2 ? vtb_steamid : vtb_zero0);
     u32 sobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + sobj) = svt;
     g_steam_user = sobj;
+
+    /* A generic interface: every method answers 0 with no arguments. */
+    u32 ivt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
+    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + ivt + i * 4) = vtb_add(vtb_zero0);
+    u32 iobj = (u32)((u8 *)galloc(4) - xrc_mem);
+    *(u32 *)(xrc_mem + iobj) = ivt;
+    g_fake_iface = iobj;
+
+    /* SteamClient017: its creation methods take (user, pipe, "Name") at the
+     * slots 0x00C17B90 uses, or (pipe, "Name") for SteamUtils. */
+    u32 cvt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
+    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + cvt + i * 4) = vtb_add(vtb_zero0);
+    const int three[] = {5, 8, 10, 11, 13, 15, 16, 17, 18, 23};   /* 0x14,0x20,0x28,0x2c,0x34,0x3c,0x40,0x44,0x48,0x5c */
+    for (unsigned i = 0; i < sizeof three / sizeof three[0]; i++)
+        *(u32 *)(xrc_mem + cvt + three[i] * 4) = vtb_add(vtb_iface3);
+    *(u32 *)(xrc_mem + cvt + 9 * 4) = vtb_add(vtb_iface2);        /* SteamUtils: (pipe, "Name") */
+    u32 cobj = (u32)((u8 *)galloc(4) - xrc_mem);
+    *(u32 *)(xrc_mem + cobj) = cvt;
+    g_steam_client = cobj;
 }
 /* ---- MSVCP100: the iostream layer the game logs through ----
  * These are MSVC 2010 member functions: `this` in ecx, callee pops the
@@ -950,7 +973,7 @@ static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
-static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = g_steam_user; ret_cdecl(c); }
+static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = g_steam_client; ret_cdecl(c); }
 
 static void fill_tm(u32 dst, const struct tm *t) {
     s32 *p = (s32 *)(xrc_mem + dst);
@@ -1238,6 +1261,26 @@ static void (*lookup_import(const char *name))(XCtx *) {
  * xrc can leave a function untranslated and let the runtime supply it. Logging
  * is the first candidate: building the game's std::ostream needs MSVC's whole
  * iostream object model, and nothing else in startup depends on the log. */
+/* Time init, supplied natively: xrc inlined 0x00C78090 into its caller and the
+ * inlined copy left an argument on the guest stack. The globals are the ones
+ * the decompilation names: 0x05BCFC08 (done), 0x05BCFC00 (frequency),
+ * 0x05BCFBF8 (counter). */
+static void manual_time_init(XCtx *c) {
+    if (*(u32 *)(xrc_mem + 0x05bcfc08u)) {
+        c->eax = 0;
+    } else {
+        LARGE_INTEGER freq, now;
+        timeBeginPeriod(1);
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now);
+        *(u32 *)(xrc_mem + 0x05bcfc08u) = 1;
+        *(u64 *)(xrc_mem + 0x05bcfc00u) = (u64)freq.QuadPart;
+        *(u64 *)(xrc_mem + 0x05bcfbf8u) = (u64)now.QuadPart;
+        c->eax = 1;
+    }
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
 static void manual_ok(XCtx *c) {
     c->eax = 1;
     c->eip = *(u32 *)(xrc_mem + c->esp);
@@ -1252,6 +1295,7 @@ static void manual_skip_log(XCtx *c) {
 static const struct { u32 addr; void (*fn)(XCtx *); const char *why; } manual_fns[] = {
     {0x00413750u, manual_skip_log, "logging setup (std::ostream) skipped"},
     {0x00c77fd0u, manual_ok, "Steam init replaced: no Steamworks yet"},
+    {0x00c78090u, manual_time_init, "time init supplied natively"},
 };
 static unsigned trace_n;
 static int trace_on(void) {
