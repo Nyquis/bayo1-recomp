@@ -64,12 +64,17 @@ static void ret_std(XCtx *c, unsigned bytes) { c->eip = *(u32 *)(xrc_mem + c->es
 
 /* ---- the imports implemented so far ---- */
 
+static CRITICAL_SECTION g_heap_lock;
+static CRITICAL_SECTION g_cs_lock;
+
 static u32 xrc_guest_heap = 0x20000000u;
 static u32 g_last_error;
 
 static void *galloc(u32 n) {
+    EnterCriticalSection(&g_heap_lock);
     u32 a = xrc_guest_heap;
     xrc_guest_heap = (xrc_guest_heap + n + 15u) & ~15u;
+    LeaveCriticalSection(&g_heap_lock);
     return xrc_mem + a;
 }
 
@@ -164,8 +169,8 @@ static void imp_HeapSize(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 
 static void imp_InitializeCriticalSectionAndSpinCount(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_InitializeCriticalSection(XCtx *c) { ret_std(c, 4); }
-static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
-static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
+static void imp_EnterCriticalSection(XCtx *c) { EnterCriticalSection(&g_cs_lock); ret_std(c, 4); }
+static void imp_LeaveCriticalSection(XCtx *c) { LeaveCriticalSection(&g_cs_lock); ret_std(c, 4); }
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
 void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
@@ -196,7 +201,47 @@ static void imp_GetExitCodeThread(XCtx *c) { u32 p = arg_i(c, 1); if (p) *(u32 *
 static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_CreateSemaphoreA(XCtx *c) { c->eax = 0x00030001u; ret_std(c, 16); }
 static void imp_ReleaseSemaphore(XCtx *c) { c->eax = 1; ret_std(c, 12); }
-static void imp_WaitForSingleObject(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+/* ---- guest threads ----
+ * Each guest thread gets a host thread, its own XCtx, its own guest stack and
+ * its own TEB. Guest memory is one shared block, so no marshalling is needed
+ * between them; the allocator and the critical-section imports are made safe
+ * instead. */
+typedef struct GThread {
+    u32 start, arg;
+    HANDLE h;
+    u32 handle;
+} GThread;
+
+#define MAX_THREADS 32
+static GThread g_threads[MAX_THREADS];
+static unsigned g_thread_count;
+
+static CRITICAL_SECTION g_heap_lock;
+static CRITICAL_SECTION g_cs_lock;      /* every guest critical section */
+
+static DWORD WINAPI host_thread(LPVOID pv) {
+    GThread *t = (GThread *)pv;
+    static XCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+
+    u32 stack = (u32)((u8 *)galloc(0x100000) - xrc_mem);
+    ctx.esp = stack + 0x100000 - 0x20;
+    ctx.fcw = 0x37f;
+    ctx.mxcsr = 0x1f80;
+    ctx.eflags_sys = 0x202;
+
+    *(u32 *)(xrc_mem + (ctx.esp -= 4)) = t->arg;
+    *(u32 *)(xrc_mem + (ctx.esp -= 4)) = 0;
+    xrc_dispatch(&ctx, t->start);
+    return 0;
+}
+
+static GThread *thread_by_handle(u32 h) {
+    for (unsigned i = 0; i < g_thread_count; i++)
+        if (g_threads[i].handle == h) return &g_threads[i];
+    return 0;
+}
+static void imp_WaitForSingleObject(XCtx *c) { GThread *t = thread_by_handle(arg_i(c, 0)); if (t && t->h) WaitForSingleObject(t->h, arg_i(c, 1)); c->eax = 0; ret_std(c, 8); }
 static void imp_CreateEventA(XCtx *c) { c->eax = 0x00030002u; ret_std(c, 16); }
 static void imp_SetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_ResetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
@@ -942,9 +987,16 @@ static void imp_sprintf(XCtx *c) {
  * null. Real guest threads are the fix, not a synchronous call. */
 static void imp__beginthreadex(XCtx *c) {
     u32 start = arg_i(c, 2), argp = arg_i(c, 3), ptid = arg_i(c, 5);
-    fprintf(stderr, "runtime: _beginthreadex(start %08x arg %08x) created, not started\n", start, argp);
     if (ptid) *(u32 *)(xrc_mem + ptid) = 1;
-    c->eax = 0x00040001u;
+    if (g_thread_count >= MAX_THREADS) { c->eax = 0x00040001u; ret_cdecl(c); return; }
+    GThread *t = &g_threads[g_thread_count];
+    t->start = start;
+    t->arg = argp;
+    t->handle = 0x00040001u + g_thread_count;
+    t->h = CreateThread(0, 0, host_thread, t, 0, 0);
+    g_thread_count++;
+    fprintf(stderr, "runtime: thread %08x started at %08x\n", t->handle, start);
+    c->eax = t->handle;
     ret_cdecl(c);
 }
 static void imp_wcscpy_s(XCtx *c) { wcscpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
@@ -1636,6 +1688,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "step: memory reserved at %p\
 ", mem); fflush(stderr);
     u32 entry = load(argv[1]);
+    InitializeCriticalSection(&g_heap_lock);
+    InitializeCriticalSection(&g_cs_lock);
     setup_teb();
     build_fn_index();
     build_vtables();
