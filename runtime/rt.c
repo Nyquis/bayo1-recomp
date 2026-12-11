@@ -529,6 +529,10 @@ static void build_vtables(void) {
     for (unsigned i = 0; i < sizeof three / sizeof three[0]; i++)
         *(u32 *)(xrc_mem + cvt + three[i] * 4) = vtb_add(vtb_iface3);
     *(u32 *)(xrc_mem + cvt + 9 * 4) = vtb_add(vtb_iface2);
+    /* Slot 25 was in the three-argument list, but the dishwasher call site
+     * passes two: popping 12 bytes there leaked four bytes of guest stack on
+     * every call, which is what eventually returned to a data address. */
+    *(u32 *)(xrc_mem + cvt + 25 * 4) = vtb_add(vtb_iface2);
     u32 cobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + cobj) = cvt;
     g_steam_client = cobj;
@@ -3452,7 +3456,12 @@ static int trace_on(void) {
     return on;
 }
 
+/* Every dispatch records (target, esp). A stack drift shows up as a jump in the
+ * esp column, and the target that caused it is named on the same line. */
+static struct { u32 t, esp, ea; } g_etrace[8192];
+static unsigned g_en;
 void xrc_dispatch(XCtx *c, u32 t) {
+    g_etrace[g_en % 8192].t = t; g_etrace[g_en % 8192].esp = c->esp; g_etrace[g_en % 8192].ea = c->eax; g_en++;
     if (trace_on() && trace_n < 20000) {
         if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
         trace_n++;
@@ -3549,6 +3558,19 @@ void xrc_bad_return(XCtx *c, u32 t) {
      * convention, so name the imports that ran last. */
     /* The caller is what we need: walk up the guest stack for words that look
      * like code, which are the enclosing frames' return addresses. */
+    {
+        /* only the main thread's stack range: the trace is global and a worker
+         * thread's hot loop otherwise fills it */
+        fprintf(stderr, "runtime: main-thread dispatch trace:\n");
+        unsigned shown = 0;
+        for (unsigned i = g_en; i-- > 0 && shown < 24; ) {
+            u32 e = g_etrace[i % 8192].esp;
+            if (e < 0x00e00000u || e >= 0x00f00000u) continue;
+            fprintf(stderr, "runtime:   %08x esp %08x eax %08x\n",
+                    g_etrace[i % 8192].t, e, g_etrace[i % 8192].ea);
+            shown++;
+        }
+    }
     fprintf(stderr, "runtime: stack:\n");
     { u32 sp = c->esp; int shown = 0;
       for (int i = 0; i < 64 && shown < 8; i++, sp += 4) {
@@ -3792,6 +3814,7 @@ int main(int argc, char **argv) {
     XFn f = translation_of(entry);
     if (!f) die("no translation of the entry point %08x", entry);
     if (getenv("XRC_WATCH")) CreateThread(0, 0, watchdog, 0, 0, 0);
+    if (getenv("XRC_IMPNAMES")) for (unsigned i = 236; i < 248 && i < imp_count; i++) fprintf(stderr, "runtime: imp[%u] = %s\n", i, imp_name[i]);
     fprintf(stderr, "step: calling entry\
 "); fflush(stderr);
     f(&c);
