@@ -680,7 +680,14 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
             if (!pp->BackBufferWidth) pp->BackBufferWidth = (UINT)(r.right - r.left);
             if (!pp->BackBufferHeight) pp->BackBufferHeight = (UINT)(r.bottom - r.top);
         }
-        fprintf(stderr, "runtime: back buffer resolved to %ux%u\n", pp->BackBufferWidth, pp->BackBufferHeight);
+        if (dbg()) fprintf(stderr, "runtime: back buffer resolved to %ux%u\n", pp->BackBufferWidth, pp->BackBufferHeight);
+        if (dbg()) { RECT wr; GetWindowRect(pp->hDeviceWindow, &wr);
+          HMONITOR mon = MonitorFromWindow(pp->hDeviceWindow, MONITOR_DEFAULTTOPRIMARY);
+          MONITORINFO mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi; GetMonitorInfoA(mon, &mi);
+          fprintf(stderr, "runtime: window at %ld,%ld %ldx%ld on monitor %ld,%ld %ldx%ld primary %d\n",
+                  wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
+                  mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                  mi.rcMonitor.bottom - mi.rcMonitor.top, (mi.dwFlags & 1) ? 1 : 0); }
         if (dbg()) { char cls[64] = "?"; GetClassNameA(pp->hDeviceWindow, cls, sizeof cls);
           RECT cr; GetClientRect(pp->hDeviceWindow, &cr);
           fprintf(stderr, "runtime: window %p IsWindow %d class %s client %ldx%ld visible %d\n",
@@ -3278,6 +3285,14 @@ static LONG WINAPI fault_filter(EXCEPTION_POINTERS *ep) {
         GetModuleFileNameA(m, path, sizeof path);
     fprintf(stderr, "runtime: fault %08x at %p in %s (base %p, rva %08llx)\n", (unsigned)ep->ExceptionRecord->ExceptionCode, a,
             path[0] ? path : "?", (void *)m, (unsigned long long)((uintptr_t)a - (uintptr_t)m));
+    CONTEXT *ctx = ep->ContextRecord;
+    if (ctx) {
+        fprintf(stderr, "runtime:   rax %p rbx %p rcx %p rdx %p\n", (void *)ctx->Rax, (void *)ctx->Rbx, (void *)ctx->Rcx, (void *)ctx->Rdx);
+        fprintf(stderr, "runtime:   rsi %p rdi %p rsp %p rbp %p\n", (void *)ctx->Rsi, (void *)ctx->Rdi, (void *)ctx->Rsp, (void *)ctx->Rbp);
+        fprintf(stderr, "runtime:   r8 %p r9 %p r10 %p r11 %p r12 %p r13 %p r14 %p r15 %p\n",
+                (void *)ctx->R8, (void *)ctx->R9, (void *)ctx->R10, (void *)ctx->R11,
+                (void *)ctx->R12, (void *)ctx->R13, (void *)ctx->R14, (void *)ctx->R15);
+    }
     void *frames[20];
     USHORT nf = CaptureStackBackTrace(1, 20, frames, 0);
     for (USHORT i = 0; i < nf; i++) {

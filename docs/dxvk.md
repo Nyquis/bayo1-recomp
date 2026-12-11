@@ -62,11 +62,36 @@ reservation at `0x7FFF0000`, and the same preceding adapter queries, it
 **succeeds and presents five frames** on both 3.2.1 and 1.10.3.
 
 So the fault is something about our process, not the parameters and not the
-version. What has been ruled out by measurement: the presentation parameters,
-the window handle (valid, visible, right class and size), the size, the
-DPI/desktop, the adapter index, the calling thread (same thread as the window),
-the host stack (16 MB reserves make no difference), COM initialisation, and the
-guest-memory reservation.
+version.
+
+Ruled out by measurement, one property at a time, using that control:
+
+- the presentation parameters — format, `BackBufferCount` 0, multisampling,
+  swap effect, vsync, and the `AutoDepthStencilFormat` case below;
+- the window: valid, visible, class and client size correct, at 0,0 on the
+  primary monitor (3440x1440), created before or after the DLL is loaded;
+- the adapter index (0) and device type (HAL), the creation flags (`0x44`);
+- the calling thread — the same host thread that created the window;
+- twelve idle threads in the process;
+- the host stack — linking with a 16 MB reserve changes nothing;
+- COM initialisation;
+- the 4 GB guest-memory reservation at `0x7FFF0000`;
+- the preceding `IDirect3D9Ex` adapter queries;
+- 1.10.3 versus 2.7.1 versus 3.2.1 (all three fail in-process).
+
+At the fault, DXVK 1.10.3 has already created one presenter
+(`VK_PRESENT_MODE_IMMEDIATE_KHR`, 2 images) and dies creating the second, the
+vertical-sync one (`VK_PRESENT_MODE_FIFO_KHR`, 3 images). The instruction is
+
+```
+d3d9.dll+0xddd0   mov rax, [rsi + 0x48]
+d3d9.dll+0xddd4   test byte [rax + 0x1c], 2
+```
+
+with `rax` 0 and `rsi` = `0x76F194D0` — the low half of a heap pointer in the
+same allocation region as `rbx` (`0x0000024876F71FD0`). A host pointer truncated
+to 32 bits is the shape of the bug, but where the truncation happens is not yet
+established.
 
 ## Two real bugs this exercise found
 
@@ -82,10 +107,15 @@ guest-memory reservation.
 
 ## Next
 
-The remaining difference between the control and the runtime has to be found by
-reproducing our process in the control, one property at a time. Untested
-candidates, cheapest first: the twelve idle guest worker threads; DXVK being
-loaded after the guest heap has grown; and the window being created before the
-DLL is loaded. If one of them reproduces the fault, it is a runtime bug with a
-runtime fix; if none does, the next step is DXVK source at the faulting
-instruction rather than more black-box bisection.
+Black-box bisection has run out. The next step is DXVK's own source at
+`d3d9.dll+0xddd0`, in the swap-chain creation that follows the first presenter —
+look for a pointer that can arrive as the low half of a host pointer — rather
+than another property of our process being guessed at.
+
+Two shortcuts were missed earlier and are worth remembering: the answer was in
+the logs all along twice (the failing run stops exactly where the working one
+prints `Presenter: Actual swap chain properties`, and the `AutoDepthStencilFormat`
+rejection is the same `D3DERR_INVALIDCALL` constant as the faulting
+instruction), and DXVK's manual says which `D3DPRESENT_PARAMETERS` fields are
+ignored when the matching flag is off. Read the log diff and the documentation
+before bisecting.
