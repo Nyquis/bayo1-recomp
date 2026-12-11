@@ -398,6 +398,13 @@ static void imp_ios_setstate(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void imp_endl(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
 static void imp_xmsg(XCtx *c) { ExitProcess(3); }
 static int g_watch;
+/* The device call, logged and refused for now: we need to know whether the
+ * game reaches it before building a DXVK-backed implementation. */
+static void imp_Direct3DCreate9Ex(XCtx *c) {
+    fprintf(stderr, "runtime: Direct3DCreate9Ex(%08x) reached\n", arg_i(c, 0));
+    c->eax = 0x8876086cu; /* D3DERR_INVALIDCALL */
+    ret_std(c, 4);
+}
 static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
@@ -1144,6 +1151,7 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!DeleteCriticalSection", imp_DeleteCriticalSection},
     {"KERNEL32.dll!Sleep", imp_Sleep},
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
+    {"d3d9.dll!Direct3DCreate9Ex", imp_Direct3DCreate9Ex},
     {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
     {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
     {"d3d9.dll!D3DPERF_SetMarker", imp_D3DPERF_SetMarker},
