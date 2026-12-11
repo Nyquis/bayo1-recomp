@@ -973,7 +973,7 @@ static void res_lock_rect(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) {
     LeaveCriticalSection(&g_cs_lock);
     if (!e) { c->eax = 0x887600e1u; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; } /* D3DERR_OUTOFVIDEOMEMORY */
 
-    static unsigned ln; if (dbg() && ln++ < 12) fprintf(stderr, "runtime: LockRect %s level %u pitch %d rows %d -> %u bytes\n", d3d_res[iface].iface, level, lr.Pitch, rows, bytes);
+    static unsigned ln; if (ln++ < 12) fprintf(stderr, "runtime: LockRect %s level %u pitch %d rows %d -> %u bytes at %08x\n", d3d_res[iface].iface, level, lr.Pitch, rows, bytes, e ? e->guest : 0);
     if (out) {
         *(s32 *)(xrc_mem + out) = lr.Pitch;
         *(u32 *)(xrc_mem + out + 4) = e->guest;
@@ -1029,7 +1029,7 @@ static void res_lock_range(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) 
     LeaveCriticalSection(&g_cs_lock);
     if (!e) { c->eax = 0x887600e1u; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; }
 
-    static unsigned bn; if (dbg() && bn++ < 12) fprintf(stderr, "runtime: Lock %s offset %u size %u -> %u bytes\n", d3d_res[iface].iface, offset, size, bytes);
+    static unsigned bn; if (bn++ < 12) fprintf(stderr, "runtime: Lock %s offset %u size %u -> %u bytes at %08x\n", d3d_res[iface].iface, offset, size, bytes, e ? e->guest : 0);
     if (ppb) *(u32 *)(xrc_mem + ppb) = e->guest;
     c->eax = 0;
     ret_std(c, 4 * (1 + d3d_res[iface].args[slot]));
