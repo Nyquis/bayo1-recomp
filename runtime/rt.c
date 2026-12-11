@@ -176,7 +176,7 @@ static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
  * translated entries is the only way to see the call chain. The instrumented
  * pages pass host function pointers; they are resolved back to guest addresses
  * through an index built once, sorted by the pointer. */
-#define RING 512
+#define RING 4096
 static struct { void *fn; void *caller; } g_ring[RING];
 static unsigned g_ring_n;
 static const XrcFn **g_by_fn;
@@ -218,11 +218,11 @@ void __cyg_profile_func_enter(void *fn, void *caller) {
 void __cyg_profile_func_exit(void *fn, void *caller) { (void)fn; (void)caller; }
 
 static void dump_ring(void) {
-    unsigned start = g_ring_n > 400 ? g_ring_n - 400 : 0;
+    unsigned start = g_ring_n > 600 ? g_ring_n - 600 : 0;
     unsigned shown = 0;
     fprintf(stderr, "runtime: last %u entries (oldest first):\n",
             g_ring_n < RING ? g_ring_n : RING);
-    for (unsigned i = start; i < g_ring_n && shown < 400; i++, shown++) {
+    for (unsigned i = start; i < g_ring_n && shown < 600; i++, shown++) {
         fprintf(stderr, "   %08x <- %08x\n", guest_of(g_ring[i % RING].fn), guest_of(g_ring[i % RING].caller));
     }
 }
@@ -312,7 +312,8 @@ static void imp_ostream_flush(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
 static void imp_ios_setstate(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void imp_endl(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
 static void imp_xmsg(XCtx *c) { ExitProcess(3); }
-static void imp_D3DPERF_BeginEvent(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static int g_watch;
+static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
 static void imp_CoInitializeEx(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 8); }
