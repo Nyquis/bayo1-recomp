@@ -218,8 +218,18 @@ static HANDLE kobj_find(u32 guest) {
         if (g_kobj[i].guest == guest) return g_kobj[i].host;
     return 0;
 }
-static void imp_CreateSemaphoreA(XCtx *c) { c->eax = kobj_add(CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0)); ret_std(c, 16); }
-static void imp_ReleaseSemaphore(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1; ret_std(c, 12); }
+static void imp_CreateSemaphoreA(XCtx *c) {
+    HANDLE h = CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0);
+    u32 g = kobj_add(h);
+    static unsigned n; if (n++ < 12) fprintf(stderr, "runtime: sem %08x init %u max %u\n", g, arg_i(c, 1), arg_i(c, 2));
+    c->eax = g; ret_std(c, 16);
+}
+static void imp_ReleaseSemaphore(XCtx *c) {
+    HANDLE h = kobj_find(arg_i(c, 0));
+    static unsigned n; if (n++ < 24) fprintf(stderr, "runtime: rel %08x count %u\n", arg_i(c, 0), arg_i(c, 1));
+    if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1;
+    ret_std(c, 12);
+}
 /* ---- guest threads ----
  * Each guest thread gets a host thread, its own XCtx, its own guest stack and
  * its own TEB. Guest memory is one shared block, so no marshalling is needed
