@@ -169,6 +169,61 @@ static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
 /* ---- the host window ----
  * The guest asks for a window; the host needs a real HWND because that is what
  * DXVK presents into. One window, one guest handle, message pump in between. */
+/* ---- function-entry tracing (-finstrument-functions) ----
+ * Direct calls (XCALLD) never reach xrc_dispatch, so a ring of the latest
+ * translated entries is the only way to see the call chain. The instrumented
+ * pages pass host function pointers; they are resolved back to guest addresses
+ * through an index built once, sorted by the pointer. */
+#define RING 512
+static struct { void *fn; void *caller; } g_ring[RING];
+static unsigned g_ring_n;
+static const XrcFn **g_by_fn;
+
+static int cmp_fn(const void *a, const void *b) {
+    const XrcFn *x = *(const XrcFn *const *)a;
+    const XrcFn *y = *(const XrcFn *const *)b;
+    return (x->fn > y->fn) - (x->fn < y->fn);
+}
+
+static void build_fn_index(void) {
+    g_by_fn = (const XrcFn **)malloc(xrc_nfns * sizeof *g_by_fn);
+    if (!g_by_fn) return;
+    for (unsigned i = 0; i < xrc_nfns; i++) g_by_fn[i] = &xrc_fns[i];
+    qsort(g_by_fn, xrc_nfns, sizeof *g_by_fn, cmp_fn);
+}
+
+static u32 guest_of(void *fn) {
+    if (!g_by_fn) return 0;
+    unsigned lo = 0, hi = xrc_nfns;
+    while (lo < hi) {
+        unsigned m = (lo + hi) / 2;
+        if ((void *)g_by_fn[m]->fn == fn) return g_by_fn[m]->addr;
+        if ((void *)g_by_fn[m]->fn < fn) lo = m + 1; else hi = m;
+    }
+    return 0;
+}
+
+void __cyg_profile_func_enter(void *fn, void *caller) {
+    (void)caller;
+    u32 g = guest_of(fn);
+    if ((g >= 0x00490000u && g < 0x004c0000u) || (g >= 0x00c50000u && g < 0x00c60000u)) {   /* game-level code only */
+        g_ring[g_ring_n % RING].fn = fn;
+        g_ring[g_ring_n % RING].caller = caller;
+        g_ring_n++;
+    }
+}
+
+void __cyg_profile_func_exit(void *fn, void *caller) { (void)fn; (void)caller; }
+
+static void dump_ring(void) {
+    unsigned start = g_ring_n > 400 ? g_ring_n - 400 : 0;
+    unsigned shown = 0;
+    fprintf(stderr, "runtime: last %u entries (oldest first):\n",
+            g_ring_n < RING ? g_ring_n : RING);
+    for (unsigned i = start; i < g_ring_n && shown < 400; i++, shown++) {
+        fprintf(stderr, "   %08x <- %08x\n", guest_of(g_ring[i % RING].fn), guest_of(g_ring[i % RING].caller));
+    }
+}
 static HWND g_hwnd;
 static u32 g_guest_hwnd = 0x00010001u;
 
@@ -893,6 +948,7 @@ static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %
           u32 v = *(u32 *)(xrc_mem + sp);
           if (v >= 0x00401000u && v < 0x00d9b84eu) { fprintf(stderr, "   stack %08x: %08x\n", sp, v); shown++; }
       } }
+    dump_ring();
     fflush(stderr); ExitProcess(arg_i(c, 0)); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
@@ -1329,6 +1385,7 @@ int main(int argc, char **argv) {
 ", mem); fflush(stderr);
     u32 entry = load(argv[1]);
     setup_teb();
+    build_fn_index();
     build_vtables();
     fprintf(stderr, "runtime: %u imports bound, entry %08x\n", imp_count, entry);
 
