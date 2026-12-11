@@ -937,8 +937,12 @@ static void imp_sprintf(XCtx *c) {
 /* ---- wide strings (the CRT's wcs* family) ---- */
 /* A thread that is created but never runs: the handle is valid and already
  * signalled, so a join returns immediately. Real guest threads come later. */
+/* The thread is created but not started: running it inline here proved wrong -
+ * it runs before its prerequisites exist and the first virtual call lands on
+ * null. Real guest threads are the fix, not a synchronous call. */
 static void imp__beginthreadex(XCtx *c) {
-    u32 ptid = arg_i(c, 5);
+    u32 start = arg_i(c, 2), argp = arg_i(c, 3), ptid = arg_i(c, 5);
+    fprintf(stderr, "runtime: _beginthreadex(start %08x arg %08x) created, not started\n", start, argp);
     if (ptid) *(u32 *)(xrc_mem + ptid) = 1;
     c->eax = 0x00040001u;
     ret_cdecl(c);
