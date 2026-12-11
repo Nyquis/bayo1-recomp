@@ -91,22 +91,41 @@ The object table is growable and recycles: `Release` now releases the host
 interface and recycles the slot, and `AddRef` mirrors to the host so a guest
 refcount cannot outlive the interface it wraps.
 
-## The current blocker: the renderer is not DXVK
+## The renderer: DXVK is in
 
-The fault filter added this session names the module on every host fault, and it
-answers a question that was open: `Direct3DCreate9Ex` is being served by
-`C:\WINDOWS\SYSTEM32\d3d9.dll`, the system D3D9, not DXVK. The project's target
-is DXVK's d3d9 over Vulkan, so "first frame on Vulkan" is not currently possible
-regardless of marshalling.
+DXVK is fetched into `work/dxvk/` (x64 `d3d9.dll`, versions 3.2.1, 2.7.1 and
+1.10.3 — see [dxvk.md](dxvk.md) for digests, licence and the measurements), and
+the runtime loads it by full path, logging the module it actually loaded:
 
-The run now creates a device, compiles its shaders and creates ~70 occlusion
-queries, then faults *inside* the system `d3d9.dll` at the 71st `CreateQuery`.
-That is worth re-testing only against DXVK; chasing a crash in a driver that is
-not the target would be wasted work.
+```
+runtime: d3d9 loaded from ...\work\dxvk\x64\d3d9.dll
+runtime: Direct3DCreate9Ex -> host ..., guest ...
+runtime: IDirect3D9Ex::CreateDeviceEx -> 00000000
+```
 
-Next: obtain a 64-bit DXVK `d3d9.dll` and load it deliberately (by full path from
-`work/`, not by name, so the system DLL cannot win). Then re-run and see where
-the frame actually stops.
+DXVK initialises fully — Vulkan device on the RTX 4090, descriptor-heap binding
+model — and on 1.10.3 creates the presenter and a real Vulkan swap chain
+(1264x681, `VK_FORMAT_R8G8B8A8_UNORM`, 2 images) before faulting.
+
+## The current blocker: a fault inside DXVK that the control does not have
+
+
+
+A minimal native x64 program (`work/dxvktest.c`) creating the same window and
+device with the same parameters against the same DLL **succeeds and presents five
+frames**, with the guest-memory reservation and the adapter queries in place. So
+the fault is a property of our process, not of the parameters or the DXVK
+version. What has been eliminated by measurement, and the untested candidates
+that remain, are listed in [dxvk.md](dxvk.md).
+
+Two real bugs came out of this and are fixed: `AutoDepthStencilFormat` is now
+cleared when `EnableAutoDepthStencil` is off (D3D9 documents it as ignored; DXVK
+validates it and rejects the device), and `CoInitializeEx`/`OleInitialize` now
+initialise COM for real instead of claiming success.
+
+Next: reproduce our process in the control one property at a time — the twelve
+idle guest threads, then DXVK loading after the guest heap has grown, then the
+window pre-dating the DLL.
 
 ## Tools that now exist
 

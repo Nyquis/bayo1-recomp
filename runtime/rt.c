@@ -400,6 +400,7 @@ static void dump_ring(void) {
     }
 }
 static HWND g_hwnd;
+static DWORD g_window_tid;
 static u32 g_guest_hwnd = 0x00010001u;
 
 static LRESULT CALLBACK host_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -414,6 +415,7 @@ static void ensure_window(void) {
     wc.hInstance = GetModuleHandleW(0);
     wc.lpszClassName = L"BayonettaRecomp";
     RegisterClassW(&wc);
+    g_window_tid = GetCurrentThreadId();
     g_hwnd = CreateWindowExW(0, L"BayonettaRecomp", L"Bayonetta", WS_OVERLAPPEDWINDOW,
                              0, 0, 1280, 720, 0, 0, wc.hInstance, 0);
     if (g_hwnd) {
@@ -659,10 +661,32 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
     pp->hDeviceWindow = d3d_hwnd(v[7]);
     pp->Windowed = v[8];
     pp->EnableAutoDepthStencil = v[9];
-    pp->AutoDepthStencilFormat = (D3DFORMAT)v[10];
+    /* D3DPRESENT_PARAMETERS documents AutoDepthStencilFormat as ignored unless
+     * EnableAutoDepthStencil is TRUE, and the game does leave D24S8 in it with
+     * the flag off. DXVK validates the field regardless and rejects the device
+     * with D3DERR_INVALIDCALL (it faults on that path inside our process), so
+     * normalise it to what the API says the field means: nothing. */
+    pp->AutoDepthStencilFormat = pp->EnableAutoDepthStencil ? (D3DFORMAT)v[10] : D3DFMT_UNKNOWN;
     pp->Flags = v[11];
+    fprintf(stderr, "runtime: pp w %u h %u fmt %u count %u ms %u msq %u swap %u win %u adepth %u adfmt %u flags %08x refresh %u interval %u\n",
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[9], v[10], v[11], v[12], v[13]);
     pp->FullScreen_RefreshRateInHz = v[12];
     pp->PresentationInterval = v[13];
+    /* A windowed back buffer of 0x0 means "the client area"; resolving it here
+     * gives the swap chain a real size and costs nothing. */
+    if (!pp->BackBufferWidth || !pp->BackBufferHeight) {
+        RECT r;
+        if (pp->hDeviceWindow && GetClientRect(pp->hDeviceWindow, &r)) {
+            if (!pp->BackBufferWidth) pp->BackBufferWidth = (UINT)(r.right - r.left);
+            if (!pp->BackBufferHeight) pp->BackBufferHeight = (UINT)(r.bottom - r.top);
+        }
+        fprintf(stderr, "runtime: back buffer resolved to %ux%u\n", pp->BackBufferWidth, pp->BackBufferHeight);
+        if (dbg()) { char cls[64] = "?"; GetClassNameA(pp->hDeviceWindow, cls, sizeof cls);
+          RECT cr; GetClientRect(pp->hDeviceWindow, &cr);
+          fprintf(stderr, "runtime: window %p IsWindow %d class %s client %ldx%ld visible %d\n",
+                  (void *)pp->hDeviceWindow, IsWindow(pp->hDeviceWindow), cls,
+                  cr.right - cr.left, cr.bottom - cr.top, IsWindowVisible(pp->hDeviceWindow)); }
+    }
 }
 
 /* D3D9's COM methods are __stdcall with `this` as the first *stack* argument
@@ -1166,6 +1190,12 @@ static void d3d9_method(XCtx *c) {
         pp_from_guest(&pp, DARG(4));
         memset(&mode, 0, sizeof mode);
         if (DARG(5)) memcpy(&mode, xrc_mem + DARG(5), sizeof mode);
+        if (dbg()) fprintf(stderr, "runtime: CreateDeviceEx adapter %u type %u flags %08x modeptr %08x focus %08x [host thread %lu, window thread %lu]\n", DARG(0), DARG(1), DARG(3), DARG(5), DARG(2), (unsigned long)GetCurrentThreadId(), (unsigned long)g_window_tid);
+        if (dbg()) fprintf(stderr, "runtime: CreateDeviceEx focus %08x, pp.hwnd %08x, %ux%u windowed %u\n",
+                DARG(2), DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 0x1c) : 0,
+                DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 0) : 0,
+                DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 4) : 0,
+                DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 0x20) : 0);
         hr = h->lpVtbl->CreateDeviceEx(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1), d3d_hwnd(DARG(2)),
                                        (DWORD)DARG(3), &pp, DARG(5) ? &mode : 0, &dev);
         fprintf(stderr, "runtime: IDirect3D9Ex::CreateDeviceEx -> %08x (host device %p)\n", (unsigned)hr, (void *)dev);
@@ -1490,10 +1520,41 @@ static void build_d3d_vtables(void) {
 }
 /* The device call, logged and refused for now: we need to know whether the
  * game reaches it before building a DXVK-backed implementation. */
+/* Load the d3d9 the project targets, not whichever one Windows would pick.
+ * DXVK ships as d3d9.dll; loading it by full path from beside this executable
+ * keeps the system DLL out of it, and the module actually loaded is logged so
+ * this never has to be guessed again. */
+static HMODULE d3d9_load(void) {
+    char self[MAX_PATH] = "";
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(0, self, sizeof self);
+    if (n) {
+        char *slash = strrchr(self, '\\');
+        if (slash) *slash = 0;
+    }
+    HMODULE m = 0;
+    const char *env = getenv("XRC_D3D9_PATH");
+    if (env && *env) m = LoadLibraryA(env);
+    if (!m && self[0]) {
+        snprintf(path, sizeof path, "%s\\dxvk\\x64\\d3d9.dll", self);
+        m = LoadLibraryA(path);
+        if (!m) fprintf(stderr, "runtime: no d3d9 at %s (%lu)\n", path, (unsigned long)GetLastError());
+    }
+    if (!m) {
+        m = LoadLibraryA("d3d9.dll");
+        fprintf(stderr, "runtime: falling back to the system d3d9.dll\n");
+    }
+    if (m) {
+        char mod[MAX_PATH] = "";
+        GetModuleFileNameA(m, mod, sizeof mod);
+        fprintf(stderr, "runtime: d3d9 loaded from %s\n", mod);
+    }
+    return m;
+}
 static void imp_Direct3DCreate9Ex(XCtx *c) {
     u32 pp = arg_i(c, 1);
     if (!g_d3d9) {
-        if (!g_d3d9_mod) g_d3d9_mod = LoadLibraryA("d3d9.dll");
+        if (!g_d3d9_mod) g_d3d9_mod = d3d9_load();
         if (g_d3d9_mod) {
             HRESULT (WINAPI *create)(UINT, IDirect3D9Ex **) =
                 (HRESULT (WINAPI *)(UINT, IDirect3D9Ex **))(void *)GetProcAddress(g_d3d9_mod, "Direct3DCreate9Ex");
@@ -1515,10 +1576,18 @@ static void imp_Direct3DCreate9Ex(XCtx *c) {
 static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
-static void imp_CoInitializeEx(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 8); }
-static void imp_CoInitialize(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 4); }
-static void imp_OleInitialize(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 4); }
-static void imp_CoUninitialize(XCtx *c) { g_co_init = 0; ret_std(c, 0); }
+/* COM has to be initialized for real, on the guest thread's own host thread:
+ * saying "yes" without doing it leaves an apartment that does not exist, and a
+ * component that then uses COM gets a failure it cannot see coming. */
+static void imp_CoInitializeEx(XCtx *c) {
+    HRESULT hr = CoInitializeEx(0, (DWORD)arg_i(c, 1));
+    if (SUCCEEDED(hr)) g_co_init = 1;
+    c->eax = (u32)hr;
+    ret_std(c, 8);
+}
+static void imp_CoInitialize(XCtx *c) { HRESULT hr = CoInitializeEx(0, COINIT_APARTMENTTHREADED); if (SUCCEEDED(hr)) g_co_init = 1; c->eax = (u32)hr; ret_std(c, 4); }
+static void imp_OleInitialize(XCtx *c) { HRESULT hr = OleInitialize(0); if (SUCCEEDED(hr)) g_co_init = 1; c->eax = (u32)hr; ret_std(c, 4); }
+static void imp_CoUninitialize(XCtx *c) { CoUninitialize(); g_co_init = 0; ret_std(c, 0); }
 static void imp_CoCreateInstance(XCtx *c) {
     u32 ppv = arg_i(c, 4);
     if (ppv) *(u32 *)(xrc_mem + ppv) = 0;
@@ -3207,14 +3276,39 @@ static LONG WINAPI fault_filter(EXCEPTION_POINTERS *ep) {
     HMODULE m = 0;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m))
         GetModuleFileNameA(m, path, sizeof path);
-    fprintf(stderr, "runtime: fault %08x at %p in %s\n", (unsigned)ep->ExceptionRecord->ExceptionCode, a,
-            path[0] ? path : "?");
+    fprintf(stderr, "runtime: fault %08x at %p in %s (base %p, rva %08llx)\n", (unsigned)ep->ExceptionRecord->ExceptionCode, a,
+            path[0] ? path : "?", (void *)m, (unsigned long long)((uintptr_t)a - (uintptr_t)m));
+    void *frames[20];
+    USHORT nf = CaptureStackBackTrace(1, 20, frames, 0);
+    for (USHORT i = 0; i < nf; i++) {
+        HMODULE m2 = 0;
+        char p2[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m2))
+            GetModuleFileNameA(m2, p2, sizeof p2);
+        const char *base = strrchr(p2, 92);
+        fprintf(stderr, "runtime:   #%u %s+%llx\n", i, base ? base + 1 : p2,
+                (unsigned long long)((uintptr_t)frames[i] - (uintptr_t)m2));
+    }
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 int main(int argc, char **argv) {
     AddVectoredExceptionHandler(1, fault_filter);
+    {
+        char self[MAX_PATH] = "", dir[MAX_PATH];
+        if (GetModuleFileNameA(0, self, sizeof self)) {
+            char *slash = strrchr(self, '\\');
+            if (slash) *slash = 0;
+            snprintf(dir, sizeof dir, "%s\\dxvk\\logs", self);
+            CreateDirectoryA(dir, 0);
+            if (!getenv("DXVK_LOG_PATH")) SetEnvironmentVariableA("DXVK_LOG_PATH", dir);
+            snprintf(dir, sizeof dir, "%s\\dxvk\\cache", self);
+            CreateDirectoryA(dir, 0);
+            if (!getenv("DXVK_STATE_CACHE_PATH")) SetEnvironmentVariableA("DXVK_STATE_CACHE_PATH", dir);
+        }
+        if (!getenv("DXVK_LOG_LEVEL")) SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <unmodified Bayonetta.exe>\n", argv[0]);
         return 2;
