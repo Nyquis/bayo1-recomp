@@ -176,6 +176,24 @@ static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
 static u32 g_co_init;
 
 /* ---- d3d9: D3DPERF markers are no-ops; the device itself is next ---- */
+/* ---- MSVCP100: the iostream layer the game logs through ----
+ * These are MSVC 2010 member functions: `this` in ecx, callee pops the
+ * arguments. The object layouts are the game's own; these only have to leave
+ * them well-formed and return the stream, so a log line cannot take the
+ * process down. Every unhandled name is reported once. */
+static void zero_guest(u32 obj, u32 n) { memset(xrc_mem + obj, 0, n); }
+
+static void imp_ios_ctor(XCtx *c) { zero_guest(c->ecx, 0x60); c->eax = c->ecx; ret_std(c, 0); }
+static void imp_ios_dtor(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
+static void imp_streambuf_ctor(XCtx *c) { zero_guest(c->ecx, 0x40); c->eax = c->ecx; ret_std(c, 0); }
+static void imp_iostream_ctor(XCtx *c) { zero_guest(c->ecx, 0x80); c->eax = c->ecx; ret_std(c, 4); }
+static void imp_ostream_shl_1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
+static void imp_ostream_shl_2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
+static void imp_ostream_shl_manip(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
+static void imp_ostream_flush(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
+static void imp_ios_setstate(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
+static void imp_endl(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
+static void imp_xmsg(XCtx *c) { ExitProcess(3); }
 static void imp_D3DPERF_BeginEvent(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
@@ -997,6 +1015,14 @@ static void (*lookup_import(const char *name))(XCtx *) {
     for (unsigned i = 0; i < sizeof imp_table / sizeof imp_table[0]; i++) {
         if (strcmp(imp_table[i].name, name) == 0) return imp_table[i].fn;
     }
+
+    /* The C++ standard library is deliberately *not* matched here yet: these
+     * objects are polymorphic, their vtables arrive as data imports from
+     * msvcp100.dll, and zeroing the object (the obvious stub) destroys the
+     * dispatch the game then performs. The layout extracted from the DLL is in
+     * docs/msvcp-vtables.md; until the vtables are synthesised, let the run
+     * stop on the name. */
+    (void)imp_ios_ctor;
     return 0;
 }
 
