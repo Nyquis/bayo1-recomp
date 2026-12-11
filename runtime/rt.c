@@ -173,6 +173,34 @@ void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
 void xrc_probe(u32 a) { fprintf(stderr, "runtime: probe [%08x] = %08x\n", a, *(u32 *)(xrc_mem + a)); }
 void xrc_mark(int n) { fprintf(stderr, "runtime: mark %d\n", n); }
 /* ---- WINMM: the timer resolution calls, nothing else ---- */
+/* The save folder: a guest-visible path until the file APIs exist. */
+static void imp_SHGetSpecialFolderPathA(XCtx *c) {
+    u32 dst = arg_i(c, 1);
+    const char *p = "C:\\Bayonetta";
+    if (dst) memcpy(xrc_mem + dst, p, strlen(p) + 1);
+    c->eax = 1;
+    ret_std(c, 16);
+}
+/* ---- kernel objects: handles that are always signalled ---- */
+/* No enumeration yet: the guest sees an empty directory. */
+static void imp_FindFirstFileA(XCtx *c) { c->eax = 0xffffffffu; ret_std(c, 8); }
+static void imp_FindNextFileA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_FindClose(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_OpenThread(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+
+static void imp_SetThreadPriorityBoost(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_SetThreadPriority(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_GetThreadPriority(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_CloseHandle(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_GetExitCodeThread(XCtx *c) { u32 p = arg_i(c, 1); if (p) *(u32 *)(xrc_mem + p) = 0; c->eax = 1; ret_std(c, 8); }
+static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_CreateSemaphoreA(XCtx *c) { c->eax = 0x00030001u; ret_std(c, 16); }
+static void imp_ReleaseSemaphore(XCtx *c) { c->eax = 1; ret_std(c, 12); }
+static void imp_WaitForSingleObject(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_CreateEventA(XCtx *c) { c->eax = 0x00030002u; ret_std(c, 16); }
+static void imp_SetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_ResetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_WaitForMultipleObjects(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_timeBeginPeriod(XCtx *c) { timeBeginPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
 static void imp_timeEndPeriod(XCtx *c) { timeEndPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
 static void imp_timeGetTime(XCtx *c) { c->eax = (u32)timeGetTime(); ret_std(c, 0); }
@@ -338,12 +366,15 @@ static void build_vtables(void) {
 
     /* SteamClient017: its creation methods take (user, pipe, "Name") at the
      * slots 0x00C17B90 uses, or (pipe, "Name") for SteamUtils. */
-    u32 cvt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
-    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + cvt + i * 4) = vtb_add(vtb_zero0);
-    const int three[] = {5, 8, 10, 11, 13, 15, 16, 17, 18, 23};   /* 0x14,0x20,0x28,0x2c,0x34,0x3c,0x40,0x44,0x48,0x5c */
+    u32 cvt = (u32)((u8 *)galloc(40 * 4) - xrc_mem);
+    for (int i = 0; i < 40; i++) *(u32 *)(xrc_mem + cvt + i * 4) = vtb_add(vtb_zero0);
+    /* Every creation method 0x00C17B90 calls takes (user, pipe, "Name") except
+     * SteamUtils at 0x24, which takes (pipe, "Name"). Slots taken from the
+     * decompilation, not guessed. */
+    const int three[] = {5, 8, 10, 11, 13, 15, 16, 17, 18, 23, 24, 25, 26, 27, 28, 29, 30, 34, 35};
     for (unsigned i = 0; i < sizeof three / sizeof three[0]; i++)
         *(u32 *)(xrc_mem + cvt + three[i] * 4) = vtb_add(vtb_iface3);
-    *(u32 *)(xrc_mem + cvt + 9 * 4) = vtb_add(vtb_iface2);        /* SteamUtils: (pipe, "Name") */
+    *(u32 *)(xrc_mem + cvt + 9 * 4) = vtb_add(vtb_iface2);
     u32 cobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + cobj) = cvt;
     g_steam_client = cobj;
@@ -435,6 +466,12 @@ static void imp_UnregisterClassA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetClassLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_SendMessageA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
 static void imp_DefWindowProcA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_GetFocus(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_SetForegroundWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_GetActiveWindow(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_SetActiveWindow(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_DestroyWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+
 static void imp_FindWindowA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 
 static void imp_GetWindowRect(XCtx *c) {
@@ -860,6 +897,22 @@ static void imp_sprintf(XCtx *c) {
     (void)used;
 }
 
+/* ---- wide strings (the CRT's wcs* family) ---- */
+/* A thread that is created but never runs: the handle is valid and already
+ * signalled, so a join returns immediately. Real guest threads come later. */
+static void imp__beginthreadex(XCtx *c) {
+    u32 ptid = arg_i(c, 5);
+    if (ptid) *(u32 *)(xrc_mem + ptid) = 1;
+    c->eax = 0x00040001u;
+    ret_cdecl(c);
+}
+static void imp_wcscpy_s(XCtx *c) { wcscpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
+static void imp_wcsncpy_s(XCtx *c) { wcsncpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2)), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
+static void imp_wcscat_s(XCtx *c) { wcscat((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
+static void imp_wcslen(XCtx *c) { c->eax = (u32)wcslen((const wchar_t *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
+static void imp_wcscmp(XCtx *c) { c->eax = (u32)wcscmp((const wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
+static void imp_wcsncmp(XCtx *c) { c->eax = (u32)wcsncmp((const wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
+static void imp_wcschr(XCtx *c) { const wchar_t *r = wcschr((const wchar_t *)(xrc_mem + arg_i(c, 0)), (wchar_t)arg_i(c, 1)); c->eax = r ? (u32)((const char *)r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
 static void imp_strcpy_s(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
 static void imp_strncpy_s(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2)), arg_i(c, 1)); c->eax = 0; ret_cdecl(c); }
 static void imp_strcat_s(XCtx *c) { strcat((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
@@ -1118,6 +1171,24 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!LoadCursorA", imp_LoadCursorA},
     {"USER32.dll!SetCursor", imp_SetCursor},
     {"USER32.dll!ShowCursor", imp_ShowCursor},
+    {"SHELL32.dll!SHGetSpecialFolderPathA", imp_SHGetSpecialFolderPathA},
+    {"KERNEL32.dll!FindFirstFileA", imp_FindFirstFileA},
+    {"KERNEL32.dll!FindNextFileA", imp_FindNextFileA},
+    {"KERNEL32.dll!FindClose", imp_FindClose},
+    {"KERNEL32.dll!OpenThread", imp_OpenThread},
+    {"KERNEL32.dll!SetThreadPriorityBoost", imp_SetThreadPriorityBoost},
+    {"KERNEL32.dll!SetThreadPriority", imp_SetThreadPriority},
+    {"KERNEL32.dll!GetThreadPriority", imp_GetThreadPriority},
+    {"KERNEL32.dll!CloseHandle", imp_CloseHandle},
+    {"KERNEL32.dll!GetExitCodeThread", imp_GetExitCodeThread},
+    {"KERNEL32.dll!ResumeThread", imp_ResumeThread},
+    {"KERNEL32.dll!CreateSemaphoreA", imp_CreateSemaphoreA},
+    {"KERNEL32.dll!ReleaseSemaphore", imp_ReleaseSemaphore},
+    {"KERNEL32.dll!WaitForSingleObject", imp_WaitForSingleObject},
+    {"KERNEL32.dll!CreateEventA", imp_CreateEventA},
+    {"KERNEL32.dll!SetEvent", imp_SetEvent},
+    {"KERNEL32.dll!ResetEvent", imp_ResetEvent},
+    {"KERNEL32.dll!WaitForMultipleObjects", imp_WaitForMultipleObjects},
     {"WINMM.dll!timeBeginPeriod", imp_timeBeginPeriod},
     {"WINMM.dll!timeEndPeriod", imp_timeEndPeriod},
     {"WINMM.dll!timeGetTime", imp_timeGetTime},
@@ -1134,6 +1205,11 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!SetClassLongA", imp_SetClassLongA},
     {"USER32.dll!SendMessageA", imp_SendMessageA},
     {"USER32.dll!DefWindowProcA", imp_DefWindowProcA},
+    {"USER32.dll!GetFocus", imp_GetFocus},
+    {"USER32.dll!SetForegroundWindow", imp_SetForegroundWindow},
+    {"USER32.dll!GetActiveWindow", imp_GetActiveWindow},
+    {"USER32.dll!SetActiveWindow", imp_SetActiveWindow},
+    {"USER32.dll!DestroyWindow", imp_DestroyWindow},
     {"USER32.dll!FindWindowA", imp_FindWindowA},
     {"USER32.dll!GetWindowRect", imp_GetWindowRect},
     {"USER32.dll!GetClientRect", imp_GetClientRect},
@@ -1204,6 +1280,14 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_onexit", imp__onexit},
     {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
+    {"MSVCR100.dll!_beginthreadex", imp__beginthreadex},
+    {"MSVCR100.dll!wcscpy_s", imp_wcscpy_s},
+    {"MSVCR100.dll!wcsncpy_s", imp_wcsncpy_s},
+    {"MSVCR100.dll!wcscat_s", imp_wcscat_s},
+    {"MSVCR100.dll!wcslen", imp_wcslen},
+    {"MSVCR100.dll!wcscmp", imp_wcscmp},
+    {"MSVCR100.dll!wcsncmp", imp_wcsncmp},
+    {"MSVCR100.dll!wcschr", imp_wcschr},
     {"MSVCR100.dll!strcpy_s", imp_strcpy_s},
     {"MSVCR100.dll!strncpy_s", imp_strncpy_s},
     {"MSVCR100.dll!strcat_s", imp_strcat_s},

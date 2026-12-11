@@ -2,3 +2,4 @@
 00413750	manual	logging setup (std::ostream): supplied by the runtime
 00c77fd0	manual	Steam init replaced by the runtime (no Steamworks yet)
 00c78090	manual	time init supplied by the runtime (xrc inlined it badly)
+00c57040	manual	window class registration supplied by the runtime
