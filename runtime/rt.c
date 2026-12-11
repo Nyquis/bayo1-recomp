@@ -468,6 +468,9 @@ static void vtb_this1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
 static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+/* returns 0 and pops one argument (plus this): the esp trace showed a four-byte
+ * leak per call on a slot the fake interface answered with zero0 */
+static void vtb_zero1(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -514,6 +517,9 @@ static void build_vtables(void) {
     /* A generic interface: every method answers 0 with no arguments. */
     u32 ivt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
     for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + ivt + i * 4) = vtb_add(vtb_zero0);
+    /* slot 8 is called with one argument: zero0 there leaked four bytes of
+     * guest stack on every call until a ret popped a data address */
+    *(u32 *)(xrc_mem + ivt + 8 * 4) = vtb_add(vtb_zero1);
     u32 iobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + iobj) = ivt;
     g_fake_iface = iobj;
@@ -3811,6 +3817,13 @@ int main(int argc, char **argv) {
     XFn f = translation_of(entry);
     if (!f) die("no translation of the entry point %08x", entry);
     if (getenv("XRC_WATCH")) CreateThread(0, 0, watchdog, 0, 0, 0);
+    if (getenv("XRC_STUBINFO")) {
+        unsigned i = (0xfe000370u - VTB_BASE) / VTB_STRIDE;
+        fprintf(stderr, "runtime: stub 0xfe000370 = index %u, handler %s\n", i,
+                vtb_fn[i] == vtb_iface2 ? "iface2 (pops 12)" :
+                vtb_fn[i] == vtb_iface3 ? "iface3 (pops 16)" :
+                vtb_fn[i] == vtb_zero0 ? "zero0 (pops 4)" : "other");
+    }
     if (getenv("XRC_IMPNAMES")) for (unsigned i = 236; i < 248 && i < imp_count; i++) fprintf(stderr, "runtime: imp[%u] = %s\n", i, imp_name[i]);
     fprintf(stderr, "step: calling entry\
 "); fflush(stderr);
