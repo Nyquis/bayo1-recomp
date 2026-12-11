@@ -3465,6 +3465,14 @@ void xrc_bad_return(XCtx *c, u32 t) {
     fprintf(stderr, "runtime: call to %08x returned to %08x, expected %08x (esp %08x)\n", t, c->eip, *(u32 *)(xrc_mem + c->esp), c->esp);
     /* The usual cause is an import whose pop count does not match its calling
      * convention, so name the imports that ran last. */
+    /* The caller is what we need: walk up the guest stack for words that look
+     * like code, which are the enclosing frames' return addresses. */
+    fprintf(stderr, "runtime: stack:\n");
+    { u32 sp = c->esp; int shown = 0;
+      for (int i = 0; i < 64 && shown < 8; i++, sp += 4) {
+          u32 v = *(u32 *)(xrc_mem + sp);
+          if (v >= 0x00401000u && v < 0x00d9b900u) { fprintf(stderr, "runtime:   %08x: %08x\n", sp, v); shown++; }
+      } }
     /* Snapshot the count: imp_ring_n is live, and other guest threads keep
      * incrementing it, so a loop against it never terminates. That is what made
      * every recent "hang" a hang. */
