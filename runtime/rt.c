@@ -621,6 +621,10 @@ static void d3d_addref(D3DEntry *o) {
 /* Releasing a guest object releases what it wrapped and recycles the slot. */
 static void d3d_release(D3DEntry *o) {
     if (!o || !o->kind) return;
+    /* XRC_NO_RELEASE=1 keeps every host interface alive and never recycles a
+     * slot: it separates "we freed something the game still uses" from every
+     * other explanation for a returned-to-null. */
+    if (getenv("XRC_NO_RELEASE")) return;
     if (--o->refs) return;
     if (o->host) {
         void **vt = *(void ***)o->host;
