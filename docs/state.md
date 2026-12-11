@@ -30,33 +30,40 @@ runtime: a call to 00000000: no function there (return 00c6eafa)
 
 ## The current blocker
 
-The game now reaches its renderer setup. Current stop:
+The game completes CRT startup, C++ construction, COM, Steam (deliberately
+offline), string setup and reaches its **renderer setup**, wrapped in D3DPERF
+markers — then tears down immediately:
 
 ```
-object 05a57944 initialised by initialiser at 00d7c740
-runtime: import not implemented: MSVCP100.dll!??0?$basic_ios@D@...
+d3d9!D3DPERF_BeginEvent -> 0
+d3d9!D3DPERF_EndEvent   -> 0
+... DeleteCriticalSection / HeapFree / HeapDestroy teardown ...
+exit(0) from 00d7810a
 ```
 
-That is `std::basic_ios<char>::basic_ios(void)` — the game has passed window
-creation, COM initialisation, Steam, D3DPERF markers and the C time functions,
-and is now constructing its C++ iostream logging layer. After this comes
-`Direct3DCreate9Ex`.
+No `USER32` call and no `Direct3DCreate9Ex` in between. The decision to stop is
+therefore a **state check**, not a failed import: something we never provided
+is read, and the code treats it as "cannot continue".
 
-Steam is deliberately **offline**: `SteamAPI_Init` returns 0. Returning success
-while providing no interfaces made the game dereference a null singleton; with
-no Steam it takes its offline path and continues.
+Also visible: `GetWindowRect` / `AdjustWindowRect` / `SetWindowPos` run earlier
+against a window that was never created (`CreateWindowExA` is never called).
 
-Next:
+Next: find the function between the D3DPERF pair and the teardown and the
+global it tests. `0x00520F40` is a map-lookup helper (returns `eax+4` or 0);
+`0x004E2930` uses it for a config string with a fallback, so the stop is after
+that.
 
-1. **MSVCP100 iostreams** (38 imports): `basic_ios`, `basic_streambuf`,
-   `basic_ostream::operator<<` for int/unsigned/short/uint64, `endl`, `setw`,
-   `clear`, `setstate`. This is MSVC 2010's ABI, so it needs a small shim with
-   the real layout, not a stub: the operators return `*this` and the objects
-   are constructed by the game.
-2. Then `d3d9.dll!Direct3DCreate9Ex`, marshalled onto DXVK.
-3. Two "falls through" trampolines remain; one bogus Ghidra function
-   (`0x00414302`, no callers or jumps) was removed from the map to get past a
-   return-address check. The exporter should learn to spot these instead.
+## Tools that now exist
+
+- **Function tracer**: `-finstrument-functions` on the pages, ring resolved to
+  guest addresses, dumped at exit. Filter by address range to keep it readable.
+  `XRC_INLINE=0` when a hook "never fires" — xrc inlines 21,301 functions by
+  default and hides them.
+- **Import ring**: last 4096 `(name, eax)` pairs, dumped at exit. This is what
+  located the D3DPERF/teardown boundary.
+- **Named stops**: any unimplemented import stops the run with its name.
+- **Overrides**: `manual` (replaced) and `wrapped` (traced) via
+  `overrides/Bayonetta/overrides.tsv`.
 4. `GetProcAddress` / `LoadLibraryA` still return 0 — keep both in mind.
 
 ## Commands
