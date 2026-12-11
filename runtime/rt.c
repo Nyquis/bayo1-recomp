@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <time.h>
+#include <d3d9.h>
 
 #include "xrc_rt.h"
 
@@ -437,7 +439,7 @@ static u32 g_co_init;
  * the guest stack balanced. */
 #define VTB_BASE 0xfe000000u
 #define VTB_STRIDE 16u
-#define VTB_MAX 256u
+#define VTB_MAX 512u
 
 static void (*vtb_fn[VTB_MAX])(XCtx *);
 static unsigned vtb_n;
@@ -535,14 +537,478 @@ static void imp_ostream_shl_2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void imp_ostream_shl_manip(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void imp_ostream_flush(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
 static void imp_ios_setstate(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
-static void imp_endl(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
-static void imp_xmsg(XCtx *c) { ExitProcess(3); }
+/* std::_Container_base0::_Orphan_all() is an empty function when iterator
+ * debugging is off, and VC9 still emits the call. */
+static void imp_msvcp_orphan_all(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
+static void imp_endl(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }static void imp_xmsg(XCtx *c) { ExitProcess(3); }
 static int g_watch;
+
+/* ---- Direct3D 9 (Phase 2) ----
+ * The guest is 32-bit and the host's d3d9.dll is 64-bit, so a guest never
+ * holds a host pointer. What it holds is a guest object: its first dword is a
+ * guest vtable of stubs, and the host interface pointer stays in this table,
+ * keyed by the guest object's address. Every method marshals its arguments:
+ * D3D's own structs are laid out identically on both sides except where an
+ * HWND sits inside them, and a HWND is 4 bytes in the guest and 8 here.
+ *
+ * Slots are addressed by offsetof on the host's own vtable type, so a method's
+ * index is never a number written from memory. */
+#define D3D_SLOT(vt, m) (offsetof(vt, m) / sizeof(void (*)(void)))
+
+typedef struct { u32 guest, kind, refs; void *host; } D3DEntry;
+enum { D3DK_D3D9 = 1, D3DK_DEV = 2, D3DK_QUERY = 3 };
+
+static D3DEntry g_d3d[64];
+static unsigned g_d3d_n;
+static HMODULE g_d3d9_mod;
+static IDirect3D9Ex *g_d3d9;
+static u32 g_vt_d3d9, g_vt_device, g_vt_query;
+/* the global stub index where each object "s vtable begins: g_vtb_i is global */
+static unsigned g_vt_base_d3d9, g_vt_base_dev, g_vt_base_query;
+/* the slot index of the vtable stub being run (one method call at a time) */
+static __thread unsigned g_vtb_i;
+
+static D3DEntry *d3d_find(u32 g) {
+    for (unsigned i = 0; i < g_d3d_n; i++)
+        if (g_d3d[i].guest == g) return &g_d3d[i];
+    return 0;
+}
+
+static D3DEntry *d3d_any(u32 kind) {
+    for (unsigned i = 0; i < g_d3d_n; i++)
+        if (g_d3d[i].kind == kind) return &g_d3d[i];
+    return 0;
+}
+
+static u32 d3d_wrap(u32 kind, void *host, u32 vtable) {
+    u32 g = (u32)((u8 *)galloc(0x40) - xrc_mem);
+    memset(xrc_mem + g, 0, 0x40);
+    *(u32 *)(xrc_mem + g) = vtable;
+    if (g_d3d_n < 64) {
+        g_d3d[g_d3d_n].guest = g;
+        g_d3d[g_d3d_n].kind = kind;
+        g_d3d[g_d3d_n].host = host;
+        g_d3d[g_d3d_n].refs = 1;
+        g_d3d_n++;
+    }
+    return g;
+}
+
+/* A guest window handle is only ever the one window the runtime made. */
+static HWND d3d_hwnd(u32 g) { return (g && g == g_guest_hwnd) ? g_hwnd : 0; }
+
+static int guid_eq(const void *a, const void *b) { return memcmp(a, b, 16) == 0; }
+
+/* IID_IDirect3D9 / IDirect3D9Ex / IDirect3DDevice9 / IDirect3DDevice9Ex, as
+ * published; defining them here avoids linking dxguid for four constants. */
+static const GUID k_iid_d3d9    = {0x81bdcbca, 0x64d4, 0x426d, {0xae,0x8d,0xad,0x01,0x47,0xf4,0x27,0x5c}};
+static const GUID k_iid_d3d9ex  = {0x02177241, 0x69fc, 0x400c, {0x8f,0xf1,0x93,0xa4,0x4d,0xf6,0x86,0x1d}};
+static const GUID k_iid_dev9    = {0xd0223b96, 0xbf7a, 0x43fd, {0x92,0xbd,0xa4,0x3b,0x0d,0x82,0xb9,0xeb}};
+static const GUID k_iid_dev9ex  = {0xb18b10ce, 0x2649, 0x405a, {0x87,0x0f,0x95,0xf7,0x77,0xd4,0x31,0x3a}};
+static const GUID k_iid_query   = {0xd9771460, 0xa695, 0x4bb3, {0x92,0x7f,0x1c,0x9d,0x07,0xe5,0x16,0x08}};
+
+/* The guest's D3DPRESENT_PARAMETERS: the same 15 fields, but hDeviceWindow is
+ * one dword, so everything after it is 4 bytes earlier than on the host. */
+static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
+    memset(pp, 0, sizeof *pp);
+    if (!g) return;
+    u32 *v = (u32 *)(xrc_mem + g);
+    pp->BackBufferWidth = v[0];
+    pp->BackBufferHeight = v[1];
+    pp->BackBufferFormat = (D3DFORMAT)v[2];
+    pp->BackBufferCount = v[3];
+    pp->MultiSampleType = (D3DMULTISAMPLE_TYPE)v[4];
+    pp->MultiSampleQuality = v[5];
+    pp->SwapEffect = (D3DSWAPEFFECT)v[6];
+    pp->hDeviceWindow = d3d_hwnd(v[7]);
+    pp->Windowed = v[8];
+    pp->EnableAutoDepthStencil = v[9];
+    pp->AutoDepthStencilFormat = (D3DFORMAT)v[10];
+    pp->Flags = v[11];
+    pp->FullScreen_RefreshRateInHz = v[12];
+    pp->PresentationInterval = v[13];
+}
+
+/* D3D9's COM methods are __stdcall with `this` as the first *stack* argument
+ * (CINTERFACE style): the game pushes the object, then the arguments, and the
+ * callee pops all of them. So arg 0 is the object and the pop is 4*(1+n). */
+#define DARG(n) arg_i(c, 1 + (n))
+
+/* The table below comes from d3d9.h via tools/gen-d3d-slots.ps1: slot order,
+ * argument count and whether the boundary actually differs. */
+#include "d3d9_slots.h"
+
+/* Forward a method that needs no marshalling: the guest's arguments *are* the
+ * host's. Guest memory is a real buffer at a fixed address and the D3D structs
+ * measured identical on both sides (docs/d3d-boundary.md), so only the
+ * methods naming an interface, an HWND or a float need their own code. */
+static u32 fwd_call(void *fn, void *self, XCtx *c, unsigned n) {
+#define A(i) arg_i(c, 1 + (i))
+    switch (n) {
+    case 0: return ((u32 (*)(void *))fn)(self);
+    case 1: return ((u32 (*)(void *, u32))fn)(self, A(0));
+    case 2: return ((u32 (*)(void *, u32, u32))fn)(self, A(0), A(1));
+    case 3: return ((u32 (*)(void *, u32, u32, u32))fn)(self, A(0), A(1), A(2));
+    case 4: return ((u32 (*)(void *, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3));
+    case 5: return ((u32 (*)(void *, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4));
+    case 6: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5));
+    case 7: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6));
+    case 8: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7));
+    case 9: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8));
+    default: return 0x80004005u; /* E_FAIL: arity beyond the table, reported by the caller */
+    }
+#undef A
+}
+
+
+static void d3d9_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    if (!o) o = d3d_any(D3DK_D3D9);
+    IDirect3D9Ex *h = o ? (IDirect3D9Ex *)o->host : 0;
+    HRESULT hr = D3D_OK;
+    unsigned slot = g_vtb_i - g_vt_base_d3d9;
+    static unsigned dn;
+    if (dbg() && dn++ < 40) fprintf(stderr, "runtime: IDirect3D9Ex slot %u (self %08x)\n", slot, self);
+    if (!h) { fprintf(stderr, "runtime: IDirect3D9Ex slot %u on no host object\n", slot); ExitProcess(6); }
+
+    switch (slot) {
+    case D3D_SLOT(IDirect3D9ExVtbl, QueryInterface): {
+        const GUID *riid = (const GUID *)(xrc_mem + DARG(0));
+        u32 ppv = DARG(1);
+        if (guid_eq(riid, &k_iid_d3d9) || guid_eq(riid, &k_iid_d3d9ex)) {
+            if (ppv) *(u32 *)(xrc_mem + ppv) = o->guest;
+            o->refs++;
+            hr = S_OK;
+        } else hr = E_NOINTERFACE;
+        c->eax = (u32)hr; ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3D9ExVtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
+
+    case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterCount):
+        c->eax = (u32)h->lpVtbl->GetAdapterCount(h); ret_std(c, 4); break;
+
+    case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterIdentifier): {
+        D3DADAPTER_IDENTIFIER9 id;
+        memset(&id, 0, sizeof id);
+        hr = h->lpVtbl->GetAdapterIdentifier(h, (UINT)DARG(0), (DWORD)DARG(1), &id);
+        if (SUCCEEDED(hr) && DARG(2)) memcpy(xrc_mem + DARG(2), &id, sizeof id);
+        c->eax = (u32)hr; ret_std(c, 16);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterModeCount):
+        c->eax = h->lpVtbl->GetAdapterModeCount(h, (UINT)DARG(0), (D3DFORMAT)DARG(1));
+        ret_std(c, 12);
+        break;
+
+    case D3D_SLOT(IDirect3D9ExVtbl, EnumAdapterModes): {
+        D3DDISPLAYMODE m;
+        memset(&m, 0, sizeof m);
+        hr = h->lpVtbl->EnumAdapterModes(h, (UINT)DARG(0), (D3DFORMAT)DARG(1), (UINT)DARG(2), &m);
+        if (SUCCEEDED(hr) && DARG(3)) memcpy(xrc_mem + DARG(3), &m, sizeof m);
+        c->eax = (u32)hr; ret_std(c, 20);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterDisplayMode): {
+        D3DDISPLAYMODE m;
+        memset(&m, 0, sizeof m);
+        hr = h->lpVtbl->GetAdapterDisplayMode(h, (UINT)DARG(0), &m);
+        if (SUCCEEDED(hr) && DARG(1)) memcpy(xrc_mem + DARG(1), &m, sizeof m);
+        c->eax = (u32)hr; ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, CheckDeviceType):
+        c->eax = (u32)h->lpVtbl->CheckDeviceType(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1),
+                                                 (D3DFORMAT)DARG(2), (D3DFORMAT)DARG(3), (BOOL)DARG(4));
+        ret_std(c, 24);
+        break;
+    case D3D_SLOT(IDirect3D9ExVtbl, CheckDeviceFormat):
+        c->eax = (u32)h->lpVtbl->CheckDeviceFormat(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1),
+                                                   (D3DFORMAT)DARG(2), (DWORD)DARG(3),
+                                                   (D3DRESOURCETYPE)DARG(4), (D3DFORMAT)DARG(5));
+        ret_std(c, 28);
+        break;
+    case D3D_SLOT(IDirect3D9ExVtbl, CheckDeviceMultiSampleType): {
+        DWORD q = 0;
+        u32 pq = DARG(5);
+        hr = h->lpVtbl->CheckDeviceMultiSampleType(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1),
+                                                   (D3DFORMAT)DARG(2), (BOOL)DARG(3),
+                                                   (D3DMULTISAMPLE_TYPE)DARG(4), pq ? &q : 0);
+        if (pq && SUCCEEDED(hr)) *(u32 *)(xrc_mem + pq) = q;
+        c->eax = (u32)hr; ret_std(c, 28);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, CheckDepthStencilMatch):
+        c->eax = (u32)h->lpVtbl->CheckDepthStencilMatch(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1),
+                                                        (D3DFORMAT)DARG(2), (D3DFORMAT)DARG(3), (D3DFORMAT)DARG(4));
+        ret_std(c, 24);
+        break;
+
+    case D3D_SLOT(IDirect3D9ExVtbl, GetDeviceCaps): {
+        D3DCAPS9 caps;
+        memset(&caps, 0, sizeof caps);
+        hr = h->lpVtbl->GetDeviceCaps(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1), &caps);
+        if (SUCCEEDED(hr) && DARG(2)) memcpy(xrc_mem + DARG(2), &caps, sizeof caps);
+        c->eax = (u32)hr; ret_std(c, 16);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterMonitor):
+        c->eax = (u32)h->lpVtbl->GetAdapterMonitor(h, (UINT)DARG(0));
+        ret_std(c, 8);
+        break;
+
+    case D3D_SLOT(IDirect3D9ExVtbl, CreateDevice): {
+        D3DPRESENT_PARAMETERS pp;
+        IDirect3DDevice9 *dev = 0;
+        pp_from_guest(&pp, DARG(4));
+        hr = h->lpVtbl->CreateDevice(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1), d3d_hwnd(DARG(2)),
+                                     (DWORD)DARG(3), &pp, &dev);
+        fprintf(stderr, "runtime: IDirect3D9Ex::CreateDevice -> %08x (host device %p)\n", (unsigned)hr, (void *)dev);
+        if (SUCCEEDED(hr)) {
+            if (DARG(5)) *(u32 *)(xrc_mem + DARG(5)) = d3d_wrap(D3DK_DEV, dev, g_vt_device);
+            c->eax = 0;
+        } else {
+            if (DARG(5)) *(u32 *)(xrc_mem + DARG(5)) = 0;
+            c->eax = (u32)hr;
+        }
+        ret_std(c, 28);
+        break;
+    }
+    case D3D_SLOT(IDirect3D9ExVtbl, CreateDeviceEx): {
+        D3DPRESENT_PARAMETERS pp;
+        D3DDISPLAYMODEEX mode;
+        IDirect3DDevice9Ex *dev = 0;
+        pp_from_guest(&pp, DARG(4));
+        memset(&mode, 0, sizeof mode);
+        if (DARG(5)) memcpy(&mode, xrc_mem + DARG(5), sizeof mode);
+        hr = h->lpVtbl->CreateDeviceEx(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1), d3d_hwnd(DARG(2)),
+                                       (DWORD)DARG(3), &pp, DARG(5) ? &mode : 0, &dev);
+        fprintf(stderr, "runtime: IDirect3D9Ex::CreateDeviceEx -> %08x (host device %p)\n", (unsigned)hr, (void *)dev);
+        if (SUCCEEDED(hr)) {
+            if (DARG(6)) *(u32 *)(xrc_mem + DARG(6)) = d3d_wrap(D3DK_DEV, dev, g_vt_device);
+            c->eax = 0;
+        } else {
+            if (DARG(6)) *(u32 *)(xrc_mem + DARG(6)) = 0;
+            c->eax = (u32)hr;
+        }
+        ret_std(c, 32);
+        break;
+    }
+    default:
+        if (slot < D3D9_SLOT_COUNT && !d3d9_manual[slot]) {
+            void **vt = *(void ***)h;
+            c->eax = fwd_call(vt[slot], h, c, d3d9_args[slot]);
+            ret_std(c, 4 * (1 + d3d9_args[slot]));
+            break;
+        }
+        fprintf(stderr, "runtime: IDirect3D9Ex slot %u (%s) needs marshalling\n", slot,
+                slot < D3D9_SLOT_COUNT ? d3d9_names[slot] : "?");
+        fflush(stderr);
+        ExitProcess(6);
+    }
+}
+
+static void dev_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    if (!o) o = d3d_any(D3DK_DEV);
+    IDirect3DDevice9Ex *d = o ? (IDirect3DDevice9Ex *)o->host : 0;
+    unsigned slot = g_vtb_i - g_vt_base_dev;
+    static unsigned en;
+    if (dbg() && en++ < 60) fprintf(stderr, "runtime: device slot %u (self %08x)\n", slot, self);
+    if (!d) { fprintf(stderr, "runtime: device slot %u on no host device\n", slot); ExitProcess(6); }
+
+    switch (slot) {
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, QueryInterface): {
+        const GUID *riid = (const GUID *)(xrc_mem + DARG(0));
+        u32 ppv = DARG(1);
+        if (guid_eq(riid, &k_iid_dev9) || guid_eq(riid, &k_iid_dev9ex)) {
+            if (ppv) *(u32 *)(xrc_mem + ppv) = o->guest;
+            o->refs++;
+            c->eax = 0;
+        } else c->eax = 0x80004002u;
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
+
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, TestCooperativeLevel): c->eax = 0; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetAvailableTextureMem):
+        c->eax = d->lpVtbl->GetAvailableTextureMem(d); ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, BeginScene): c->eax = (u32)d->lpVtbl->BeginScene(d); ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, EndScene): c->eax = (u32)d->lpVtbl->EndScene(d); ret_std(c, 4); break;
+
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Clear): {
+        u32 rects = DARG(1);
+        float z = *(float *)(xrc_mem + c->esp + 4 * (1 + 4));
+        c->eax = (u32)d->lpVtbl->Clear(d, (DWORD)DARG(0),
+                                       rects ? (const D3DRECT *)(xrc_mem + rects) : 0,
+                                       (DWORD)DARG(2), (D3DCOLOR)DARG(3), z,
+                                       (DWORD)DARG(5));
+        ret_std(c, 4 * 7);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Present): {
+        u32 src = DARG(0), dst = DARG(1), dirty = DARG(3);
+        HRESULT r = d->lpVtbl->Present(d,
+                                       src ? (const RECT *)(xrc_mem + src) : 0,
+                                       dst ? (const RECT *)(xrc_mem + dst) : 0,
+                                       d3d_hwnd(DARG(2)),
+                                       dirty ? (const RGNDATA *)(xrc_mem + dirty) : 0);
+        static unsigned n;
+        if (n++ < 3) fprintf(stderr, "runtime: Present -> %08x\n", (unsigned)r);
+        c->eax = (u32)r;
+        ret_std(c, 4 * 5);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, PresentEx): {
+        u32 src = DARG(0), dst = DARG(1), dirty = DARG(3);
+        HRESULT r = d->lpVtbl->PresentEx(d,
+                                         src ? (const RECT *)(xrc_mem + src) : 0,
+                                         dst ? (const RECT *)(xrc_mem + dst) : 0,
+                                         d3d_hwnd(DARG(2)),
+                                         dirty ? (const RGNDATA *)(xrc_mem + dirty) : 0,
+                                         (DWORD)DARG(4));
+        c->eax = (u32)r;
+        ret_std(c, 4 * 6);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateQuery): {
+        IDirect3DQuery9 *q = 0;
+        HRESULT r = d->lpVtbl->CreateQuery(d, (D3DQUERYTYPE)DARG(0), DARG(1) ? &q : 0);
+        static unsigned qn; if (dbg() && qn++ < 8) fprintf(stderr, "runtime: CreateQuery type %u -> %08x\n", DARG(0), (unsigned)r);
+        if (SUCCEEDED(r) && DARG(1)) *(u32 *)(xrc_mem + DARG(1)) = d3d_wrap(D3DK_QUERY, q, g_vt_query);
+        c->eax = (u32)r;
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetDirect3D): {
+        D3DEntry *p = d3d_any(D3DK_D3D9);
+        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = p ? p->guest : 0;
+        c->eax = 0;
+        ret_std(c, 8);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetDeviceCaps): {
+        D3DCAPS9 caps;
+        memset(&caps, 0, sizeof caps);
+        HRESULT r = d->lpVtbl->GetDeviceCaps(d, &caps);
+        if (SUCCEEDED(r) && DARG(0)) memcpy(xrc_mem + DARG(0), &caps, sizeof caps);
+        c->eax = (u32)r;
+        ret_std(c, 8);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetDisplayMode): {
+        D3DDISPLAYMODE m;
+        memset(&m, 0, sizeof m);
+        HRESULT r = d->lpVtbl->GetDisplayMode(d, (UINT)DARG(0), &m);
+        if (SUCCEEDED(r) && DARG(1)) memcpy(xrc_mem + DARG(1), &m, sizeof m);
+        c->eax = (u32)r;
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, WaitForVBlank):
+        c->eax = (u32)d->lpVtbl->WaitForVBlank(d, (UINT)DARG(0)); ret_std(c, 8); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, SetMaximumFrameLatency):
+        c->eax = (u32)d->lpVtbl->SetMaximumFrameLatency(d, (UINT)DARG(0)); ret_std(c, 8); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetMaximumFrameLatency): {
+        UINT v = 0;
+        HRESULT r = d->lpVtbl->GetMaximumFrameLatency(d, DARG(0) ? &v : 0);
+        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = v;
+        c->eax = (u32)r;
+        ret_std(c, 8);
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CheckDeviceState):
+        c->eax = (u32)d->lpVtbl->CheckDeviceState(d, d3d_hwnd(DARG(0))); ret_std(c, 8); break;
+    default:
+        if (slot < DEV_SLOT_COUNT && !dev_manual[slot]) {
+            void **vt = *(void ***)d;
+            c->eax = fwd_call(vt[slot], d, c, dev_args[slot]);
+            ret_std(c, 4 * (1 + dev_args[slot]));
+            break;
+        }
+        fprintf(stderr, "runtime: IDirect3DDevice9Ex slot %u (%s) needs marshalling\n", slot,
+                slot < DEV_SLOT_COUNT ? dev_names[slot] : "?");
+        fflush(stderr);
+        ExitProcess(6);
+    }
+}
+
+static void query_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    if (!o) o = d3d_any(D3DK_QUERY);
+    IDirect3DQuery9 *q = o ? (IDirect3DQuery9 *)o->host : 0;
+    unsigned slot = g_vtb_i - g_vt_base_query;
+    if (!q) { fprintf(stderr, "runtime: IDirect3DQuery9 slot %u on no host query\n", slot); ExitProcess(6); }
+
+    switch (slot) {
+    case D3D_SLOT(IDirect3DQuery9Vtbl, QueryInterface): {
+        const GUID *riid = (const GUID *)(xrc_mem + DARG(0));
+        u32 ppv = DARG(1);
+        if (riid && ppv && guid_eq(riid, &k_iid_query)) {
+            *(u32 *)(xrc_mem + ppv) = o->guest;
+            o->refs++;
+            c->eax = 0;
+        } else c->eax = 0x80004002u;
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(IDirect3DQuery9Vtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DQuery9Vtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DQuery9Vtbl, GetDevice): {
+        D3DEntry *p = d3d_any(D3DK_DEV);
+        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = p ? p->guest : 0;
+        c->eax = 0;
+        ret_std(c, 8);
+        break;
+    }
+    default: {
+        void **vt = *(void ***)q;
+        c->eax = fwd_call(vt[slot], q, c, 4); /* GetType/GetDataSize/Issue/GetData: 0..3 args */
+        ret_std(c, 4 * (1 + (slot == D3D_SLOT(IDirect3DQuery9Vtbl, GetData) ? 3u : slot == D3D_SLOT(IDirect3DQuery9Vtbl, Issue) ? 1u : 0u)));
+        break;
+    }
+    }
+}
+
+static void build_d3d_vtables(void) {    g_vt_base_d3d9 = vtb_n;
+    g_vt_d3d9 = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
+    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + g_vt_d3d9 + i * 4) = vtb_add(d3d9_method);
+    g_vt_base_dev = vtb_n;
+    g_vt_device = (u32)((u8 *)galloc(140 * 4) - xrc_mem);
+    for (int i = 0; i < 140; i++) *(u32 *)(xrc_mem + g_vt_device + i * 4) = vtb_add(dev_method);
+    g_vt_base_query = vtb_n;
+    g_vt_query = (u32)((u8 *)galloc(8 * 4) - xrc_mem);
+    for (int i = 0; i < 8; i++) *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
+}
+
 /* The device call, logged and refused for now: we need to know whether the
  * game reaches it before building a DXVK-backed implementation. */
 static void imp_Direct3DCreate9Ex(XCtx *c) {
-    fprintf(stderr, "runtime: Direct3DCreate9Ex(%08x) reached\n", arg_i(c, 0));
-    c->eax = 0x8876086cu; /* D3DERR_INVALIDCALL */
+    u32 pp = arg_i(c, 1);
+    if (!g_d3d9) {
+        if (!g_d3d9_mod) g_d3d9_mod = LoadLibraryA("d3d9.dll");
+        if (g_d3d9_mod) {
+            HRESULT (WINAPI *create)(UINT, IDirect3D9Ex **) =
+                (HRESULT (WINAPI *)(UINT, IDirect3D9Ex **))(void *)GetProcAddress(g_d3d9_mod, "Direct3DCreate9Ex");
+            if (create) create((UINT)arg_i(c, 0), &g_d3d9);
+        }
+    }
+    if (g_d3d9) {
+        u32 g = d3d_wrap(D3DK_D3D9, g_d3d9, g_vt_d3d9);
+        if (pp) *(u32 *)(xrc_mem + pp) = g;
+        c->eax = 0;
+        fprintf(stderr, "runtime: Direct3DCreate9Ex -> host %p, guest %08x\n", (void *)g_d3d9, g);
+    } else {
+        if (pp) *(u32 *)(xrc_mem + pp) = 0;
+        c->eax = 0x8876086cu; /* D3DERR_INVALIDCALL */
+        fprintf(stderr, "runtime: Direct3DCreate9Ex failed: no host d3d9.dll\n");
+    }
     ret_std(c, 8);
 }
 static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
@@ -570,8 +1036,26 @@ static void imp_UpdateWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_CreateWindowExA(XCtx *c) { fprintf(stderr, "runtime: instrumented entries so far: %u\n", g_enters); ensure_window(); fprintf(stderr, "runtime: CreateWindowExA -> host %p, guest %08x\n", (void *)g_hwnd, g_hwnd ? g_guest_hwnd : 0); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
 static u32 g_wndproc;
 static void imp_RegisterClassExA(XCtx *c) { u32 p = arg_i(c, 0); if (p) g_wndproc = *(u32 *)(xrc_mem + p + 8); c->eax = 1; ret_std(c, 4); }
-static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }
-static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+/* MONITORINFO is four dwords and two RECTs: byte-identical on both sides, so
+ * the host fills it and the guest buffer takes the copy the caller sized. */
+static void imp_GetMonitorInfoA(XCtx *c) {
+    u32 g = arg_i(c, 0), p = arg_i(c, 1);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    HMONITOR mon = (HMONITOR)(ULONG_PTR)g;
+    if (!mon) mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    if (!GetMonitorInfoA(mon, &mi)) { c->eax = 0; ret_std(c, 8); return; }
+    if (p) {
+        u32 cb = *(u32 *)(xrc_mem + p);
+        u32 n = cb && cb < sizeof mi ? cb : (u32)sizeof mi;
+        memcpy(xrc_mem + p, &mi, n);
+    }
+    c->eax = 1;
+    ret_std(c, 8);
+}
+
+static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_GetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_SetWindowTextA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
@@ -1677,6 +2161,7 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!CreateWindowExA", imp_CreateWindowExA},
     {"USER32.dll!RegisterClassExA", imp_RegisterClassExA},
     {"USER32.dll!GetDC", imp_GetDC},
+    {"USER32.dll!GetMonitorInfoA", imp_GetMonitorInfoA},
     {"USER32.dll!ReleaseDC", imp_ReleaseDC},
     {"USER32.dll!SetWindowLongA", imp_SetWindowLongA},
     {"USER32.dll!GetWindowLongA", imp_GetWindowLongA},
@@ -1802,6 +2287,7 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_onexit", imp__onexit},
     {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
+    {"MSVCP100.dll!?_Orphan_all@_Container_base0@std@@QAEXXZ", imp_msvcp_orphan_all},
     {"MSVCR100.dll!pow", imp_pow},
     {"MSVCR100.dll!atan2", imp_atan2},
     {"MSVCR100.dll!sin", imp_sin},
@@ -1967,7 +2453,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
     }
     if (t >= VTB_BASE && t < VTB_BASE + VTB_MAX * VTB_STRIDE) {
         unsigned i = (t - VTB_BASE) / VTB_STRIDE;
-        if (i < vtb_n && vtb_fn[i]) { vtb_fn[i](c); return; }
+        if (i < vtb_n && vtb_fn[i]) { g_vtb_i = i; vtb_fn[i](c); return; }
     }
 
     if (t == 0x0049e870u) {
@@ -2169,6 +2655,7 @@ int main(int argc, char **argv) {
     setup_teb();
     build_fn_index();
     build_vtables();
+    build_d3d_vtables();
     fprintf(stderr, "runtime: %u imports bound, entry %08x\n", imp_count, entry);
 
     /* Guest copies of the command line and environment. */

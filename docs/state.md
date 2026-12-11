@@ -52,12 +52,29 @@ retranslation:
 | `0x00D77E30` | `__ftol2_sse`: x87 `st(0)` -> int in `eax` (via `fa[0]`) |
 | `0x00D77E66` | the same helper's int64 slow path, edx:eax |
 
-## The current blocker
+## Phase 2: the device
 
-`IDirect3D9Ex` and `IDirect3DDevice9Ex` do not exist. `Direct3DCreate9Ex` has to
-return a real object: a COM interface whose vtable the guest can call, with every
-method marshalled onto the host's 64-bit `d3d9.dll` (DXVK). Until then the game
-gets `D3DERR_INVALIDCALL` and carries on without a device.
+`Direct3DCreate9Ex` now returns a real guest object backed by the host's 64-bit
+`d3d9.dll`, and so do `IDirect3DDevice9Ex` and `IDirect3DQuery9`:
+
+```
+runtime: Direct3DCreate9Ex -> host 0000..., guest 59332060
+runtime: IDirect3D9Ex::CreateDeviceEx -> 00000000 (host device 0000...)
+runtime: CreateQuery type 8 -> 00000000
+```
+
+The method surface is generated, not hand-written: `tools/gen-d3d-slots.ps1`
+reads `d3d9.h` and emits `work/gen/d3d9_slots.h` (argument count, marshalling
+flag and name per slot), and a generic forwarder calls any slot whose boundary
+does not actually differ. Which ones differ is measured in
+[d3d-boundary.md](d3d-boundary.md); only `HWND`-carrying structs and
+interface-valued parameters need their own code.
+
+The current stop is the resource layer: the device asks for
+`CreateVertexDeclaration`, then the textures, vertex and index buffers, shaders
+and state blocks. Each returns a host interface that has to be wrapped as a
+guest object, and each accepts one back.
+
 ## Tools that now exist
 
 - **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,
