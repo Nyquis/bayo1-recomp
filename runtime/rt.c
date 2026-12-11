@@ -60,6 +60,8 @@ static unsigned imp_ring_n;
 /* first-call order per import: the startup story, in order */
 static unsigned char imp_seen[IMP_MAX];
 static u32 imp_first[IMP_MAX];
+static u32 imp_hist[IMP_MAX];           /* call count per import, for XRC_WATCH */
+static volatile XCtx *g_main_ctx;       /* the main guest thread's context, for diagnostics */
 static unsigned imp_nfirst;
 static unsigned imp_count;
 
@@ -278,11 +280,24 @@ typedef struct GThread {
     HANDLE h;
     u32 handle;
     u32 tid;                                /* the id GetCurrentThreadId reports */
+    volatile XCtx *ctx;                     /* for XRC_WATCH: where this thread is */
+    volatile u32 last_t, last_esp;          /* last dispatch, survives ExitThread */
+    volatile int alive;
+    volatile unsigned trace_n;              /* for the worker trace below */
 } GThread;
 
 #define MAX_THREADS 32
 static GThread g_threads[MAX_THREADS];
 static unsigned g_thread_count;
+static __thread GThread *g_self_thread;  /* the GThread of this host thread, if it is one */
+/* A guest thread is created suspended and resumed at its creator's next
+ * dispatch. That is after the creator has run the code that follows the
+ * creation call - which is where guest code records that the thread is
+ * running (0x00C7BBD0 stores 0x05BEA8BC right after _beginthread). Letting the
+ * new thread run first inverts that order, and the worker at 0x00C7BB20 can
+ * then die before the flag is set, leaving the shutdown wait at 0x00C7B330
+ * waiting for a thread that no longer exists. */
+static __thread HANDLE g_pending_resume;
 
 static CRITICAL_SECTION g_heap_lock;
 static CRITICAL_SECTION g_cs_lock;      /* every guest critical section */
@@ -304,7 +319,13 @@ static DWORD WINAPI host_thread(LPVOID pv) {
 
     *(u32 *)(xrc_mem + (ctx.esp -= 4)) = t->arg;
     *(u32 *)(xrc_mem + (ctx.esp -= 4)) = 0;
+    t->ctx = &ctx;
+    t->alive = 1;
+    g_self_thread = t;
     xrc_dispatch(&ctx, t->start);
+    t->alive = 0;
+    g_self_thread = 0;
+    t->ctx = 0;
     return 0;
 }
 
@@ -410,6 +431,7 @@ static void dump_ring(void) {
 }
 static HWND g_hwnd;
 static DWORD g_window_tid;
+static DWORD g_main_tid;                     /* host thread of the main guest thread */
 static u32 g_guest_hwnd = 0x00010001u;
 
 static LRESULT CALLBACK host_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -455,6 +477,7 @@ static u32 g_co_init;
 
 static void (*vtb_fn[VTB_MAX])(XCtx *);
 static unsigned vtb_n;
+static __thread unsigned g_vtb_i;       /* index of the stub being dispatched */
 
 static u32 vtb_add(void (*fn)(XCtx *)) {
     if (vtb_n >= VTB_MAX) { fprintf(stderr, "runtime: vtable stub overflow\n"); ExitProcess(5); }
@@ -519,9 +542,16 @@ static void build_vtables(void) {
     /* A generic interface: every method answers 0 with no arguments. */
     u32 ivt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
     for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + ivt + i * 4) = vtb_add(vtb_zero0);
-    /* slot 8 is called with one argument: zero0 there leaked four bytes of
-     * guest stack on every call until a ret popped a data address */
+    /* Slots 5, 8, 0x2C and 0x34 are each called with one stack argument: zero0
+     * there leaked four bytes of guest stack on every call until a ret popped a
+     * data address. 0x2C is SteamController003's from 0x00C773BE, 8 from its
+     * 0x00C7734E, 5 from 0x00C777A6 and 0x34 from 0x00C85318 (`push edx; call
+     * [eax+0x34]`, the callee pops). */
+    *(u32 *)(xrc_mem + ivt + 3 * 4) = vtb_add(vtb_zero1);
+    *(u32 *)(xrc_mem + ivt + 5 * 4) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 8 * 4) = vtb_add(vtb_zero1);
+    *(u32 *)(xrc_mem + ivt + 0x2C) = vtb_add(vtb_zero1);
+    *(u32 *)(xrc_mem + ivt + 0x34) = vtb_add(vtb_zero1);
     u32 iobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + iobj) = ivt;
     g_fake_iface = iobj;
@@ -593,8 +623,6 @@ static IDirect3D9Ex *g_d3d9;
 static u32 g_vt_d3d9, g_vt_device, g_vt_query;
 /* the global stub index where each object "s vtable begins: g_vtb_i is global */
 static unsigned g_vt_base_d3d9, g_vt_base_dev, g_vt_base_query;
-/* the slot index of the vtable stub being run (one method call at a time) */
-static __thread unsigned g_vtb_i;
 
 static D3DEntry *d3d_find(u32 g) {
     for (unsigned i = 0; i < g_d3d_n; i++)
@@ -608,7 +636,17 @@ static D3DEntry *d3d_any(u32 kind) {
     return 0;
 }
 
+static void d3d_addref(D3DEntry *o);
+
 static u32 d3d_wrap(u32 kind, void *host, u32 vtable) {
+    /* GetSurfaceLevel hands back the same host surface for a given level on
+     * every call; wrapping it again each time fills the table and breaks the
+     * object identity the guest compares. One guest object per (kind, host). */
+    for (unsigned k = 0; k < g_d3d_n; k++)
+        if (g_d3d[k].kind == kind && g_d3d[k].host == host) {
+            d3d_addref(&g_d3d[k]);   /* GetSurfaceLevel returns a new reference */
+            return g_d3d[k].guest;
+        }
     u32 g = (u32)((u8 *)galloc(0x40) - xrc_mem);
     memset(xrc_mem + g, 0, 0x40);
     *(u32 *)(xrc_mem + g) = vtable;
@@ -1081,6 +1119,16 @@ static void res_method(XCtx *c) {
         if (!strcmp(nm, "UnlockRect")) { res_unlock(c, i, o, slot); return; }
         if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Lock")) { res_lock_range(c, i, o, slot); return; }
         if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Unlock")) { res_unlock_range(c, i, o, slot); return; }
+        /* GetSurfaceLevel returns a new interface, so the generator marks it
+         * manual and it needs a wrapper of its own. */
+        if (i == IF_TEX && !strcmp(nm, "GetSurfaceLevel")) {
+            IDirect3DSurface9 *p = 0;
+            HRESULT hr = ((IDirect3DTexture9 *)h)->lpVtbl->GetSurfaceLevel((IDirect3DTexture9 *)h, (UINT)DARG(0), DARG(1) ? &p : 0);
+            if (SUCCEEDED(hr)) WRAP_OUT(DARG(1), p, IF_SURF);
+            c->eax = (u32)hr;
+            ret_std(c, 4 * (1 + 2));
+            return;
+        }
     }
     /* GetDevice is the one slot every one of these interfaces shares, and it
      * hands the device back through a pointer-to-pointer. */
@@ -1291,6 +1339,15 @@ static void dev_method(XCtx *c) {
         c->eax = d->lpVtbl->GetAvailableTextureMem(d); ret_std(c, 4); break;
     case D3D_SLOT(IDirect3DDevice9ExVtbl, BeginScene): c->eax = (u32)d->lpVtbl->BeginScene(d); ret_std(c, 4); break;
     case D3D_SLOT(IDirect3DDevice9ExVtbl, EndScene): c->eax = (u32)d->lpVtbl->EndScene(d); ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Reset): {
+        D3DPRESENT_PARAMETERS pp;
+        pp_from_guest(&pp, DARG(0));
+        c->eax = (u32)d->lpVtbl->Reset(d, &pp);
+        fprintf(stderr, "runtime: Reset(%ux%u, %u Hz) -> %08x\n", pp.BackBufferWidth,
+                pp.BackBufferHeight, pp.PresentationInterval, (unsigned)c->eax);
+        ret_std(c, 8);
+        break;
+    }
 
     case D3D_SLOT(IDirect3DDevice9ExVtbl, Clear): {
         u32 rects = DARG(1);
@@ -1302,15 +1359,16 @@ static void dev_method(XCtx *c) {
         ret_std(c, 4 * 7);
         break;
     }
-    case D3D_SLOT(IDirect3DDevice9ExVtbl, Present): {
-        u32 src = DARG(0), dst = DARG(1), dirty = DARG(3);
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Present): {        u32 src = DARG(0), dst = DARG(1), dirty = DARG(3);
         HRESULT r = d->lpVtbl->Present(d,
                                        src ? (const RECT *)(xrc_mem + src) : 0,
                                        dst ? (const RECT *)(xrc_mem + dst) : 0,
                                        d3d_hwnd(DARG(2)),
                                        dirty ? (const RGNDATA *)(xrc_mem + dirty) : 0);
         static unsigned n;
-        if (n++ < 3) fprintf(stderr, "runtime: Present -> %08x\n", (unsigned)r);
+        if (n < 3) fprintf(stderr, "runtime: Present -> %08x\n", (unsigned)r);
+        else if ((n % 300) == 0) fprintf(stderr, "runtime: Present #%u -> %08x\n", n, (unsigned)r);
+        n++;
         c->eax = (u32)r;
         ret_std(c, 4 * 5);
         break;
@@ -1691,13 +1749,52 @@ static u32 g_vt_di8;
 static unsigned g_vt_base_di8;
 static const unsigned char di8_args[11] = {2,0,0,3,4,1,2,2,3,5,5};
 
-static void di8_method(XCtx *c) {
-    unsigned slot = g_vtb_i - g_vt_base_di8;
+/* IDirectInputDevice8, handed out by CreateDevice. Every slot below takes its
+ * stack words with `this` included, because these are stdcall methods: the
+ * call sites push the object as well (`push eax ; call [vtbl+N]`). The counts
+ * are the pushes at the call sites that use 0x05BCF908:
+ *   0x24 (9) GetDeviceState      3   0x2C (11) SetDataFormat      2
+ *   0x34 (13) SetCooperativeLevel 3  0x1C (7) Acquire            1
+ *   0x20 (8) Unacquire            1  0x08 (2) Release            1 */
+static u32 g_vt_di8dev;
+static unsigned g_vt_base_di8dev;
+
+static void di8dev_method(XCtx *c) {
+    unsigned slot = g_vtb_i - g_vt_base_di8dev;
     u32 self = arg_i(c, 0);
     switch (slot) {
     case 0: { u32 ppv = arg_i(c, 2); if (ppv) *(u32 *)(xrc_mem + ppv) = self; c->eax = 0; ret_std(c, 12); return; }
     case 1: c->eax = 1; ret_std(c, 4); return;
     case 2: c->eax = 0; ret_std(c, 4); return;
+    case 7: case 8: c->eax = 0; ret_std(c, 4); return;
+    case 9: { u32 cb = arg_i(c, 1), p = arg_i(c, 2);
+              if (p) memset(xrc_mem + p, 0, cb > 0x100 ? 0x100 : cb);
+              c->eax = 0; ret_std(c, 12); return; }
+    case 11: c->eax = 0; ret_std(c, 8); return;
+    case 13: c->eax = 0; ret_std(c, 12); return;
+    default:
+        fprintf(stderr, "runtime: IDirectInputDevice8 slot %u not handled (self %08x)\n", slot, self);
+        fatal_exit(6);
+    }
+}
+
+static void di8_method(XCtx *c) {
+    unsigned slot = g_vtb_i - g_vt_base_di8;
+    u32 self = arg_i(c, 0);
+    if (getenv("XRC_IMPDBG"))
+        fprintf(stderr, "runtime: di8 slot %u self %08x (base %u i %u)\n", slot, self, g_vt_base_di8, g_vtb_i);
+    switch (slot) {
+    case 0: { u32 ppv = arg_i(c, 2); if (ppv) *(u32 *)(xrc_mem + ppv) = self; c->eax = 0; ret_std(c, 12); return; }
+    case 1: c->eax = 1; ret_std(c, 4); return;
+    case 2: c->eax = 0; ret_std(c, 4); return;
+    case 3: { u32 ppdev = arg_i(c, 2);
+              u32 d = (u32)((u8 *)galloc(8) - xrc_mem);
+              memset(xrc_mem + d, 0, 8);
+              *(u32 *)(xrc_mem + d) = g_vt_di8dev;
+              if (ppdev) *(u32 *)(xrc_mem + ppdev) = d;
+              if (getenv("XRC_IMPDBG"))
+                  fprintf(stderr, "runtime: IDirectInput8::CreateDevice -> %08x (ppdev %08x)\n", d, ppdev);
+              c->eax = 0; ret_std(c, 16); return; }
     default:
         if (slot < sizeof di8_args) { c->eax = 0x80004005u; ret_std(c, 4 * (1 + di8_args[slot])); return; }
         fprintf(stderr, "runtime: IDirectInput8 slot %u out of range\n", slot);
@@ -1711,6 +1808,9 @@ static void imp_DirectInput8Create(XCtx *c) {
     memset(xrc_mem + g, 0, 8);
     *(u32 *)(xrc_mem + g) = g_vt_di8;
     if (ppv) *(u32 *)(xrc_mem + ppv) = g;
+    if (getenv("XRC_IMPDBG"))
+        fprintf(stderr, "runtime: DirectInput8Create ppv %08x -> %08x vt %08x [3]=%08x\n",
+                ppv, g, g_vt_di8, g_vt_di8 ? *(u32 *)(xrc_mem + g_vt_di8 + 12) : 0);
     c->eax = 0;
     ret_std(c, 20);
 }
@@ -1780,6 +1880,9 @@ static void build_d3d_vtables(void) {
     g_vt_base_di8 = vtb_n;
     g_vt_di8 = (u32)((u8 *)galloc(11 * 4) - xrc_mem);
     for (int i = 0; i < 11; i++) *(u32 *)(xrc_mem + g_vt_di8 + i * 4) = vtb_add(di8_method);
+    g_vt_base_di8dev = vtb_n;
+    g_vt_di8dev = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
+    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + g_vt_di8dev + i * 4) = vtb_add(di8dev_method);
     g_vt_base_ct = vtb_n;
     g_vt_ct = (u32)((u8 *)galloc(64 * 4) - xrc_mem);
     for (int i = 0; i < 64; i++) *(u32 *)(xrc_mem + g_vt_ct + i * 4) = vtb_add(ct_method);    g_vt_base_buffer = vtb_n;
@@ -1849,7 +1952,7 @@ static void imp_Direct3DCreate9Ex(XCtx *c) {
     }
     ret_std(c, 8);
 }
-static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
+static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; static unsigned n; if (n++ < 8) fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
 /* COM has to be initialized for real, on the guest thread's own host thread:
@@ -2092,10 +2195,24 @@ static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_GetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_SetWindowTextA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_PeekMessageA(XCtx *c) {
-    static u32 peeks;
     MSG m;
     ensure_window();
+    /* A message queue belongs to the thread that owns the window. The guest's
+     * audio thread also pumps messages (PeekMessage(&msg, NULL, ...)) while it
+     * waits to be told to stop, and handing it the main window's queue made it
+     * dispatch that window's traffic forever: the queue never drained, so it
+     * never saw the shutdown flag and the main thread waited on it forever.
+     * Only the thread that owns the window may see its messages. */
+    u32 want = arg_i(c, 1);
+    if (want && want != g_guest_hwnd) { c->eax = 0; ret_std(c, 20); return; }
+    if (!want && g_main_tid && GetCurrentThreadId() != g_main_tid) { c->eax = 0; ret_std(c, 20); return; }
     if (g_hwnd && PeekMessageW(&m, g_hwnd, 0, 0, PM_REMOVE)) {
+        /* The swapchain paints this window; GDI never does. If the guest does
+         * not validate a WM_PAINT it has taken (this game peeks and handles
+         * messages inline), Windows re-posts it on every pass and PeekMessage
+         * can never return zero. Validate on dequeue so the queue can drain;
+         * the guest still sees the message in its MSG. */
+        if (m.message == 0x000F) ValidateRect(g_hwnd, 0);
         u32 *p = (u32 *)arg_p(c, 0);
         p[0] = g_guest_hwnd;   /* hwnd */
         p[1] = m.message;
@@ -2128,6 +2245,11 @@ static void imp_DispatchMessageA(XCtx *c) {
     *(u32 *)(xrc_mem + (c->esp -= 4)) = 0;
     xrc_dispatch(c, g_wndproc);
     c->esp = saved;
+    /* The window is painted by the swapchain, not by GDI, so the guest has no
+     * reason to call BeginPaint. Leaving the update region set makes Windows
+     * post WM_PAINT again for every pass, and a loop that only renders when
+     * there is no message never reaches Present. */
+    if (msg == 0x000F && g_hwnd) ValidateRect(g_hwnd, 0);
     c->eax = 0;
     ret_std(c, 4);
 }
@@ -2145,6 +2267,21 @@ static void imp_SetCursorPos(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_ClientToScreen(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_ScreenToClient(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_GetWindowTextA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+/* The game asks for the display name of a virtual key while building its key
+ * binding table. Returning an empty name is correct for a device with no
+ * layout-specific names; the buffer is left as the empty string. */
+static void imp_GetKeyNameTextW(XCtx *c) {
+    u32 buf = arg_i(c, 1), cch = arg_i(c, 2);
+    if (buf && cch) *(u16 *)(xrc_mem + buf) = 0;
+    c->eax = 0;
+    ret_std(c, 12);
+}
+static void imp_GetKeyNameTextA(XCtx *c) {
+    u32 buf = arg_i(c, 1), cch = arg_i(c, 2);
+    if (buf && cch) *(u8 *)(xrc_mem + buf) = 0;
+    c->eax = 0;
+    ret_std(c, 12);
+}
 static void imp_LoadIconA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_UnregisterClassA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetClassLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
@@ -2218,6 +2355,12 @@ static void imp_InterlockedCompareExchange(XCtx *c) {
     c->eax = __atomic_load_n((u32 *)(xrc_mem + a), __ATOMIC_SEQ_CST);
     if (c->eax == cmp) __atomic_store_n((u32 *)(xrc_mem + a), v, __ATOMIC_SEQ_CST);
     ret_std(c, 12);
+}
+
+static void imp_InterlockedExchangeAdd(XCtx *c) {
+    u32 a = arg_i(c, 0), v = arg_i(c, 1);
+    c->eax = __atomic_fetch_add((u32 *)(xrc_mem + a), v, __ATOMIC_SEQ_CST);
+    ret_std(c, 8);
 }
 
 static void imp_OutputDebugStringA(XCtx *c) { ret_std(c, 4); }
@@ -2633,7 +2776,7 @@ static void imp_FindFirstFileA(XCtx *c) {
     const char *pat = gp(c, 0);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
-    static unsigned n; if (dbg() && n++ < 29) fprintf(stderr, "runtime: FindFirstFileA \"%s\" -> %s\n", pat, h == INVALID_HANDLE_VALUE ? "fail" : fd.cFileName);
+    static unsigned n; if (dbg() && n++ < 29) fprintf(stderr, "runtime: FindFirstFileA \"%s\" (thread %08x) -> %s\n", pat, g_self_thread ? g_self_thread->start : 0, h == INVALID_HANDLE_VALUE ? "fail" : fd.cFileName);
     if (h == INVALID_HANDLE_VALUE) { g_last_error = (u32)GetLastError(); c->eax = 0xffffffffu; ret_std(c, 8); return; }
     memcpy(arg_p(c, 1), &fd, sizeof fd);
     u32 g = 0;
@@ -2878,9 +3021,15 @@ static u32 spawn_guest(u32 start, u32 argp, u32 ptid) {
     t->start = start;
     t->arg = argp;
     t->handle = 0x00040001u + g_thread_count;
-    t->h = CreateThread(0, 0, host_thread, t, 0, 0);
+    t->h = CreateThread(0, 0, host_thread, t, CREATE_SUSPENDED, 0);
     t->tid = t->h ? (u32)GetThreadId(t->h) : 0;
     g_thread_count++;
+    /* resumed by this thread's next dispatch; see g_pending_resume */
+    if (t->h) {
+        HANDLE old = g_pending_resume;
+        g_pending_resume = t->h;
+        if (old) ResumeThread(old);
+    }
     /* The id out-parameter is the pool's join key: OpenThread looks a worker up
      * by it. Reporting one constant for all of them makes every join miss. */
     if (ptid) *(u32 *)(xrc_mem + ptid) = t->tid;
@@ -2900,8 +3049,18 @@ static void imp__beginthread(XCtx *c) {
 
 /* The worker's last act: the guest thread ends here, like the CRT does, so the
  * dispatch of this thread's context simply stops. */
-static void imp__endthreadex(XCtx *c) { ExitThread(arg_i(c, 0)); }
-static void imp__endthread(XCtx *c) { ExitThread(0); }
+static void imp__endthreadex(XCtx *c) {
+    fprintf(stderr, "runtime: _endthreadex(%u) from %08x\n", arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
+    ExitThread(arg_i(c, 0));
+}
+static void imp__endthread(XCtx *c) {
+    fprintf(stderr, "runtime: _endthread from %08x (thread start %08x) flags %08x %08x %08x %08x\n",
+            *(u32 *)(xrc_mem + c->esp), g_self_thread ? g_self_thread->start : 0,
+            *(u32 *)(xrc_mem + 0x5bea8b8), *(u32 *)(xrc_mem + 0x5bea8bc),
+            *(u32 *)(xrc_mem + 0x5bea8c0), *(u32 *)(xrc_mem + 0x5bea8c4));
+    if (g_self_thread) g_self_thread->alive = 0;
+    ExitThread(0);
+}
 static void imp_wcscpy_s(XCtx *c) { wcscpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
 static void imp_wcsncpy_s(XCtx *c) { wcsncpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2)), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
 static void imp_wcscat_s(XCtx *c) { wcscat((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
@@ -2925,6 +3084,63 @@ static void imp_memcpy_s(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_
 static void imp_atoi(XCtx *c) { c->eax = (u32)atoi((const char *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
 static void imp_strtol(XCtx *c) { c->eax = (u32)strtol((const char *)(xrc_mem + arg_i(c, 0)), 0, (int)arg_i(c, 2)); ret_cdecl(c); }
 static void imp_strstr(XCtx *c) { const char *r = strstr((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
+static void imp_strrchr(XCtx *c) { const char *r = strrchr((const char *)(xrc_mem + arg_i(c, 0)), (int)arg_i(c, 1)); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
+static void imp_lstrlenA(XCtx *c) { c->eax = (u32)strlen((const char *)(xrc_mem + arg_i(c, 0))); ret_std(c, 4); }
+static void imp_memchr(XCtx *c) { void *r = memchr(xrc_mem + arg_i(c, 0), (int)arg_i(c, 1), arg_i(c, 2)); c->eax = r ? (u32)((u8 *)r - xrc_mem) : 0; ret_cdecl(c); }
+static void imp_strpbrk(XCtx *c) { const char *r = strpbrk((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
+static void imp_strtok(XCtx *c) { char *r = strtok(arg_i(c, 0) ? (char *)(xrc_mem + arg_i(c, 0)) : 0, (const char *)(xrc_mem + arg_i(c, 1))); c->eax = r ? (u32)(r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
+static void ret_d(XCtx *c, double v);
+static void imp_strtod(XCtx *c) {
+    const char *s = (const char *)(xrc_mem + arg_i(c, 0));
+    u32 endp = arg_i(c, 1);
+    char *end = 0;
+    double d = strtod(s, endp ? &end : 0);
+    if (endp) *(u32 *)(xrc_mem + endp) = end ? (u32)(end - (const char *)xrc_mem) : 0;
+    ret_d(c, d);
+}
+static void imp_strtoul(XCtx *c) { c->eax = (u32)strtoul((const char *)(xrc_mem + arg_i(c, 0)), 0, (int)arg_i(c, 2)); ret_cdecl(c); }
+static void imp__strtoi64(XCtx *c) { s64 v = (s64)strtoll((const char *)(xrc_mem + arg_i(c, 0)), 0, (int)arg_i(c, 2)); c->eax = (u32)v; c->edx = (u32)(v >> 32); ret_cdecl(c); }
+static void imp_getenv(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp_srand(XCtx *c) { srand(arg_i(c, 0)); ret_cdecl(c); }
+static void imp_rand(XCtx *c) { c->eax = (u32)rand(); ret_cdecl(c); }
+static void imp_div(XCtx *c) { int a = (int)arg_i(c, 0), b = (int)arg_i(c, 1); c->eax = (u32)(a / b); c->edx = (u32)(a % b); ret_cdecl(c); }
+static void imp_ldiv(XCtx *c) { s32 a = (s32)arg_i(c, 0), b = (s32)arg_i(c, 1); c->eax = (u32)(a / b); c->edx = (u32)(a % b); ret_cdecl(c); }
+static void imp_isalpha(XCtx *c) { c->eax = isalpha((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isdigit(XCtx *c) { c->eax = isdigit((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isalnum(XCtx *c) { c->eax = isalnum((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isupper(XCtx *c) { c->eax = isupper((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_islower(XCtx *c) { c->eax = islower((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isprint(XCtx *c) { c->eax = isprint((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isgraph(XCtx *c) { c->eax = isgraph((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isspace(XCtx *c) { c->eax = isspace((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+static void imp_isxdigit(XCtx *c) { c->eax = isxdigit((int)arg_i(c, 0)) ? 1 : 0; ret_cdecl(c); }
+
+/* Global* and the few KERNEL32 odds the boot path asks for. */
+static void imp_GlobalAlloc(XCtx *c) { c->eax = (u32)((u8 *)galloc(arg_i(c, 1) ? arg_i(c, 1) : 1) - xrc_mem); ret_std(c, 8); }
+static void imp_GlobalFree(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_GlobalSize(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_GetStdHandle(XCtx *c) { c->eax = 0x00080001u + arg_i(c, 0); ret_std(c, 4); }
+static void imp_ExpandEnvironmentStringsA(XCtx *c) {
+    u32 src = arg_i(c, 0), dst = arg_i(c, 1), n = arg_i(c, 2);
+    const char *s = (const char *)(xrc_mem + src);
+    u32 len = (u32)strlen(s);
+    if (dst && n) { u32 k = len < n - 1 ? len : n - 1; memcpy(xrc_mem + dst, s, k); *(u8 *)(xrc_mem + dst + k) = 0; }
+    c->eax = len + 1; ret_std(c, 12);
+}
+static void imp_LoadLibraryA(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_LoadLibraryExA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+static void imp_FreeLibrary(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_SuspendThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_TerminateThread(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_SleepEx(XCtx *c) { Sleep(arg_i(c, 0)); c->eax = 0; ret_std(c, 8); }
+static void imp_SetEndOfFile(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_FormatMessageA(XCtx *c) { c->eax = 0; ret_std(c, 28); }
+static void imp_PeekNamedPipe(XCtx *c) { c->eax = 0; ret_std(c, 24); }
+static void imp__iob_func(XCtx *c) {
+    static u32 io;
+    if (!io) { io = (u32)((u8 *)galloc(3 * 0x40) - xrc_mem); memset(xrc_mem + io, 0, 3 * 0x40); }
+    c->eax = io; ret_cdecl(c);
+}
 static void imp__stricmp(XCtx *c) { c->eax = (u32)_stricmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
 static void imp__strnicmp(XCtx *c) { c->eax = (u32)_strnicmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
 /* ---- C runtime math ----
@@ -2950,6 +3166,23 @@ static void imp_ceil(XCtx *c) { ret_d(c, ceil(darg(c, 0))); }
 static void imp_CIpow(XCtx *c) { c->st0 = (double)(float)pow(c->fa[0], c->fa[1]); ret_cdecl(c); }
 static void imp_CIcos(XCtx *c) { c->st0 = (double)(float)cos(c->fa[0]); ret_cdecl(c); }
 static void imp_CIfmod(XCtx *c) { c->st0 = (double)(float)fmod(c->fa[0], c->fa[1]); ret_cdecl(c); }
+
+/* ---- the SSE2 libm helpers ----
+ * VS2010 emits these for float/double math: arguments in xmm0 (and xmm1 for
+ * the two-argument forms), result back in xmm0. The call sites marshal the
+ * guest's xmm registers through c->x (XCALLM), so these read and write it
+ * directly. They are cdecl: nothing is popped from the guest stack. */
+static void imp_libm_sinf(XCtx *c)   { c->x[0].f[0] = sinf(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_cosf(XCtx *c)   { c->x[0].f[0] = cosf(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_tanf(XCtx *c)   { c->x[0].f[0] = tanf(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_asinf(XCtx *c)  { c->x[0].f[0] = asinf(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_acosf(XCtx *c)  { c->x[0].f[0] = acosf(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_log10f(XCtx *c) { c->x[0].f[0] = log10f(c->x[0].f[0]); ret_cdecl(c); }
+static void imp_libm_powf(XCtx *c)   { c->x[0].f[0] = powf(c->x[0].f[0], c->x[1].f[0]); ret_cdecl(c); }
+static void imp_libm_cos(XCtx *c)    { c->x[0].d[0] = cos(c->x[0].d[0]); ret_cdecl(c); }
+static void imp_libm_pow(XCtx *c)    { c->x[0].d[0] = pow(c->x[0].d[0], c->x[1].d[0]); ret_cdecl(c); }
+/* atan2(y, x): xmm0 = y, xmm1 = x */
+static void imp_libm_atan2(XCtx *c)  { c->x[0].d[0] = atan2(c->x[0].d[0], c->x[1].d[0]); ret_cdecl(c); }
 static void imp_toupper(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'a' && ch <= 'z') ? ch - 32 : ch; ret_cdecl(c); }
 static void imp_tolower(XCtx *c) { unsigned ch = arg_i(c, 0); c->eax = (ch >= 'A' && ch <= 'Z') ? ch + 32 : ch; ret_cdecl(c); }
 
@@ -3098,6 +3331,27 @@ static void imp__localtime64_s(XCtx *c) {
 }
 static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
+/* size_t wcstombs(char *dest, const wchar_t *src, size_t n): the key-name
+ * conversion path reaches this. UTF-8 is a superset for the ASCII key names
+ * this produces; anything else becomes '?'. */
+static void imp_wcstombs(XCtx *c) {
+    u32 dst = arg_i(c, 0), src = arg_i(c, 1), n = arg_i(c, 2);
+    const u16 *s = src ? (const u16 *)(xrc_mem + src) : 0;
+    u8 *d = dst ? (u8 *)(xrc_mem + dst) : 0;
+    u32 i = 0;
+    if (!s) { c->eax = 0; ret_cdecl(c); return; }
+    while (n && s[i] && i + 1 < n) {
+        u32 w = s[i];
+        if (w < 0x80) d[i] = (u8)w;
+        else if (w < 0x800) { if (i + 2 >= n) break; d[i] = (u8)(0xC0 | (w >> 6)); d[i + 1] = (u8)(0x80 | (w & 0x3F)); i++; }
+        else { if (i + 3 >= n) break; d[i] = (u8)(0xE0 | (w >> 12)); d[i + 1] = (u8)(0x80 | ((w >> 6) & 0x3F)); d[i + 2] = (u8)(0x80 | (w & 0x3F)); i += 2; }
+        i++;
+    }
+    if (n) d[i < n ? i : n - 1] = 0;
+    c->eax = i;
+    ret_cdecl(c);
+}
+
 static void imp_exit(XCtx *c) {
     fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
     /* The ring holds four thousand entries; dumping all of them buries
@@ -3117,14 +3371,58 @@ static void imp_free(XCtx *c) { ret_cdecl(c); }
  * cheapest honest answer to "how far did startup get?". */
 static DWORD WINAPI watchdog(LPVOID p) {
     (void)p;
+    static u32 prev[IMP_MAX];
     unsigned last = 0;
     for (;;) {
         Sleep(3000);
         fprintf(stderr, "runtime: --- imports %u, distinct %u (window %u), %llu bytes read ---\n", imp_ring_n, imp_nfirst, imp_ring_n - last, g_read_bytes);
+        last = imp_ring_n;
         for (unsigned i = 0; i < imp_nfirst; i++)
             fprintf(stderr, "runtime:   %3u %s\n", i, imp_name[imp_first[i]]);
+        {
+            unsigned shown = 0;
+            for (unsigned k = 0; k < 12; k++) {
+                unsigned best = 0, bestn = 0;
+                for (unsigned i = 0; i < imp_count; i++) {
+                    u32 d = imp_hist[i] - prev[i];
+                    if (d > bestn) { bestn = d; best = i; }
+                }
+                if (!bestn) break;
+                fprintf(stderr, "runtime:   hot %6u %s\n", bestn, imp_name[best]);
+                prev[best] = imp_hist[best];
+                shown++;
+            }
+            (void)shown;
+            for (unsigned i = 0; i < imp_count; i++) prev[i] = imp_hist[i];
+        }
+        if (g_main_ctx) {
+            XCtx *c = (XCtx *)g_main_ctx;
+            fprintf(stderr, "runtime:   main eip %08x esp %08x eax %08x  flags %08x %08x %08x %08x\n",
+                    c->eip, c->esp, c->eax,
+                    *(u32 *)(xrc_mem + 0x5bea8b8), *(u32 *)(xrc_mem + 0x5bea8bc),
+                    *(u32 *)(xrc_mem + 0x5bea8c0), *(u32 *)(xrc_mem + 0x5bea8c4));
+            unsigned shown = 0;
+            for (u32 sp = c->esp; sp < c->esp + 0x200 && shown < 8; sp += 4) {
+                u32 v = *(u32 *)(xrc_mem + sp);
+                if (v >= 0x00401000u && v < 0x00d9b900u) {
+                    fprintf(stderr, "runtime:     stack %08x: %08x\n", sp, v);
+                    shown++;
+                }
+            }
+            for (unsigned i = 0; i < g_thread_count; i++) {
+                GThread *g = &g_threads[i];
+                const char *ln = "?";
+                u32 ra = 0;
+                if (g->last_t >= IMP_BASE && g->last_t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
+                    unsigned k = (g->last_t - IMP_BASE) / IMP_STRIDE;
+                    if (k < imp_count) ln = imp_name[k];
+                    ra = *(u32 *)(xrc_mem + g->last_esp);
+                }
+                fprintf(stderr, "runtime:   thread %08x start %08x alive %d last %08x (%s, ret %08x) esp %08x\n",
+                        g->tid, g->start, g->alive, g->last_t, ln, ra, g->last_esp);
+            }
+        }
         fflush(stderr);
-        last = imp_ring_n;
     }
     return 0;
 }
@@ -3142,6 +3440,271 @@ static void imp_memcmp(XCtx *c) { c->eax = (u32)memcmp(xrc_mem + arg_i(c, 0), xr
 static void imp_strlen(XCtx *c) { c->eax = (u32)strlen((const char *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
 static void imp_strcmp(XCtx *c) { c->eax = (u32)strcmp((const char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); ret_cdecl(c); }
 static void imp_strcpy(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 1))); c->eax = arg_i(c, 0); ret_cdecl(c); }
+
+/* ---- registry ----
+ * The game only opens/creates its settings key and reads values; a fresh
+ * install has none of them, so open/create succeed with a fresh handle and
+ * every query reports ERROR_FILE_NOT_FOUND. That is the state a first run
+ * starts from, and the game then uses its defaults. */
+static u32 g_reg_next = 0x00050001u;
+
+static void imp_RegOpenKeyExA(XCtx *c) {
+    u32 phk = arg_i(c, 4);
+    if (phk) *(u32 *)(xrc_mem + phk) = g_reg_next++;
+    c->eax = 0;                                  /* ERROR_SUCCESS */
+    ret_std(c, 20);
+}
+static void imp_RegCreateKeyExA(XCtx *c) {
+    u32 phk = arg_i(c, 7), disp = arg_i(c, 8);
+    if (phk) *(u32 *)(xrc_mem + phk) = g_reg_next++;
+    if (disp) *(u32 *)(xrc_mem + disp) = 1;      /* REG_CREATED_NEW_KEY */
+    c->eax = 0;
+    ret_std(c, 36);
+}
+static void imp_RegQueryValueExA(XCtx *c) {
+    u32 type = arg_i(c, 3), cb = arg_i(c, 5);
+    if (type) *(u32 *)(xrc_mem + type) = 0;
+    if (cb) *(u32 *)(xrc_mem + cb) = 0;
+    c->eax = 2;                                  /* ERROR_FILE_NOT_FOUND */
+    ret_std(c, 24);
+}
+
+/* XInput ordinal 2 is XInputGetState, 3 is XInputSetState. There is no pad, so
+ * both report ERROR_DEVICE_NOT_CONNECTED and the game keeps using DirectInput. */
+static void imp_XInputGetState(XCtx *c) { c->eax = 1167; ret_std(c, 8); }
+static void imp_XInputSetState(XCtx *c) { c->eax = 1167; ret_std(c, 8); }
+
+/* ---- D3DX math ----
+ * Pure functions over guest memory, so they need no host D3DX at all. All of
+ * them are WINAPI (stdcall): the callee pops every stack argument, which is
+ * what the `call thunk` sites expect (they add nothing to esp afterwards).
+ * Matrices are row-major the way d3dx9math.h defines D3DXMATRIX: m[0..3] is
+ * row 0, translation lives in m[12..14], and vectors multiply as row vectors. */
+static float *fv3(u32 p) { return (float *)(xrc_mem + p); }
+static float *fm4(u32 p) { return (float *)(xrc_mem + p); }
+
+static void mat_identity(float *m) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1.0f; }
+
+static void imp_D3DXVec3TransformNormal(XCtx *c) {
+    u32 o = arg_i(c, 0), v = arg_i(c, 1), mp = arg_i(c, 2);
+    if (o && v && mp) {
+        float *p = fv3(o), *q = fv3(v), *m = fm4(mp);
+        float x = q[0], y = q[1], z = q[2];
+        p[0] = x * m[0] + y * m[4] + z * m[8];
+        p[1] = x * m[1] + y * m[5] + z * m[9];
+        p[2] = x * m[2] + y * m[6] + z * m[10];
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXVec3TransformCoord(XCtx *c) {
+    u32 o = arg_i(c, 0), v = arg_i(c, 1), mp = arg_i(c, 2);
+    if (o && v && mp) {
+        float *p = fv3(o), *q = fv3(v), *m = fm4(mp);
+        float x = q[0], y = q[1], z = q[2];
+        float w = x * m[3] + y * m[7] + z * m[11] + m[15];
+        if (w == 0.0f) w = 1.0f;
+        p[0] = (x * m[0] + y * m[4] + z * m[8] + m[12]) / w;
+        p[1] = (x * m[1] + y * m[5] + z * m[9] + m[13]) / w;
+        p[2] = (x * m[2] + y * m[6] + z * m[10] + m[14]) / w;
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXVec3Normalize(XCtx *c) {
+    u32 o = arg_i(c, 0), v = arg_i(c, 1);
+    if (o && v) {
+        float *p = fv3(o), *q = fv3(v);
+        float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        if (len > 0.0f) { p[0] = q[0] / len; p[1] = q[1] / len; p[2] = q[2] / len; }
+        else { p[0] = p[1] = p[2] = 0.0f; }
+    }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXVec3Project(XCtx *c) {
+    u32 o = arg_i(c, 0), vp = arg_i(c, 1), proj = arg_i(c, 3), view = arg_i(c, 4), world = arg_i(c, 5);
+    if (o && vp) {
+        float *q = fv3(o);
+        float v[4] = { q[0], q[1], q[2], 1.0f }, t[4];
+        if (world) { float *m = fm4(world);
+            t[0] = v[0]*m[0]+v[1]*m[4]+v[2]*m[8]+v[3]*m[12];
+            t[1] = v[0]*m[1]+v[1]*m[5]+v[2]*m[9]+v[3]*m[13];
+            t[2] = v[0]*m[2]+v[1]*m[6]+v[2]*m[10]+v[3]*m[14];
+            t[3] = v[0]*m[3]+v[1]*m[7]+v[2]*m[11]+v[3]*m[15];
+            memcpy(v, t, sizeof v); }
+        if (view) { float *m = fm4(view);
+            t[0] = v[0]*m[0]+v[1]*m[4]+v[2]*m[8]+v[3]*m[12];
+            t[1] = v[0]*m[1]+v[1]*m[5]+v[2]*m[9]+v[3]*m[13];
+            t[2] = v[0]*m[2]+v[1]*m[6]+v[2]*m[10]+v[3]*m[14];
+            t[3] = v[0]*m[3]+v[1]*m[7]+v[2]*m[11]+v[3]*m[15];
+            memcpy(v, t, sizeof v); }
+        if (proj) { float *m = fm4(proj);
+            t[0] = v[0]*m[0]+v[1]*m[4]+v[2]*m[8]+v[3]*m[12];
+            t[1] = v[0]*m[1]+v[1]*m[5]+v[2]*m[9]+v[3]*m[13];
+            t[2] = v[0]*m[2]+v[1]*m[6]+v[2]*m[10]+v[3]*m[14];
+            t[3] = v[0]*m[3]+v[1]*m[7]+v[2]*m[11]+v[3]*m[15];
+            memcpy(v, t, sizeof v); }
+        if (v[3] != 0.0f) { v[0] /= v[3]; v[1] /= v[3]; v[2] /= v[3]; }
+        q[0] = (v[0] + 1.0f) * 0.5f * (float)*(u32 *)(xrc_mem + vp + 8) + (float)*(u32 *)(xrc_mem + vp);
+        q[1] = (1.0f - v[1]) * 0.5f * (float)*(u32 *)(xrc_mem + vp + 12) + (float)*(u32 *)(xrc_mem + vp + 4);
+        q[2] = v[2] * (*(float *)(xrc_mem + vp + 20) - *(float *)(xrc_mem + vp + 16)) + *(float *)(xrc_mem + vp + 16);
+    }
+    c->eax = o; ret_std(c, 24);
+}
+static void imp_D3DXMatrixIdentity(XCtx *c) { if (arg_i(c, 0)) mat_identity(fm4(arg_i(c, 0))); c->eax = arg_i(c, 0); ret_std(c, 4); }
+static void imp_D3DXMatrixTranslation(XCtx *c) {
+    u32 o = arg_i(c, 0);
+    if (o) { float *m = fm4(o); mat_identity(m); m[12] = *(float *)(xrc_mem + c->esp + 4 + 4); m[13] = *(float *)(xrc_mem + c->esp + 4 + 8); m[14] = *(float *)(xrc_mem + c->esp + 4 + 12); }
+    c->eax = o; ret_std(c, 16);
+}
+static void imp_D3DXMatrixScaling(XCtx *c) {
+    u32 o = arg_i(c, 0);
+    if (o) { float *m = fm4(o); mat_identity(m); m[0] = *(float *)(xrc_mem + c->esp + 4 + 4); m[5] = *(float *)(xrc_mem + c->esp + 4 + 8); m[10] = *(float *)(xrc_mem + c->esp + 4 + 12); }
+    c->eax = o; ret_std(c, 16);
+}
+static void imp_D3DXMatrixRotationX(XCtx *c) {
+    u32 o = arg_i(c, 0);
+    if (o) { float a = *(float *)(xrc_mem + c->esp + 8); float s = sinf(a), co = cosf(a); float *m = fm4(o);
+             mat_identity(m); m[5] = co; m[6] = s; m[9] = -s; m[10] = co; }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXMatrixRotationY(XCtx *c) {
+    u32 o = arg_i(c, 0);
+    if (o) { float a = *(float *)(xrc_mem + c->esp + 8); float s = sinf(a), co = cosf(a); float *m = fm4(o);
+             mat_identity(m); m[0] = co; m[2] = -s; m[8] = s; m[10] = co; }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXMatrixRotationZ(XCtx *c) {
+    u32 o = arg_i(c, 0);
+    if (o) { float a = *(float *)(xrc_mem + c->esp + 8); float s = sinf(a), co = cosf(a); float *m = fm4(o);
+             mat_identity(m); m[0] = co; m[1] = s; m[4] = -s; m[5] = co; }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXMatrixTranspose(XCtx *c) {
+    u32 o = arg_i(c, 0), a = arg_i(c, 1);
+    if (o && a) { float *p = fm4(o), *m = fm4(a);
+        p[0]=m[0]; p[1]=m[4]; p[2]=m[8];  p[3]=m[12];
+        p[4]=m[1]; p[5]=m[5]; p[6]=m[9];  p[7]=m[13];
+        p[8]=m[2]; p[9]=m[6]; p[10]=m[10]; p[11]=m[14];
+        p[12]=m[3]; p[13]=m[7]; p[14]=m[11]; p[15]=m[15]; }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXMatrixMultiply(XCtx *c) {
+    u32 o = arg_i(c, 0), ap = arg_i(c, 1), bp = arg_i(c, 2);
+    if (o && ap && bp) {
+        float *p = fm4(o), *a = fm4(ap), *b = fm4(bp), t[16];
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                t[i*4+j] = a[i*4+0]*b[0*4+j] + a[i*4+1]*b[1*4+j] + a[i*4+2]*b[2*4+j] + a[i*4+3]*b[3*4+j];
+        memcpy(p, t, sizeof t);
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXMatrixInverse(XCtx *c) {
+    u32 o = arg_i(c, 0), dp = arg_i(c, 1), mp = arg_i(c, 2);
+    double det = 0.0;
+    if (mp) {
+        const float *m = fm4(mp);
+        double inv[16];
+        inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+        inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+        inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+        inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+        inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+        inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+        inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+        inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+        inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+        inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+        inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+        inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+        inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+        inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+        inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+        inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+        det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+        if (dp) *(float *)(xrc_mem + dp) = (float)det;
+        if (o && det != 0.0) { float *p = fm4(o); for (int i = 0; i < 16; i++) p[i] = (float)(inv[i] / det); }
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXMatrixRotationAxis(XCtx *c) {
+    u32 o = arg_i(c, 0), ap = arg_i(c, 1);
+    float a = *(float *)(xrc_mem + c->esp + 4 + 8);
+    if (o && ap) {
+        float *p = fm4(o), *v = fv3(ap);
+        float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        float x = len ? v[0]/len : 0, y = len ? v[1]/len : 0, z = len ? v[2]/len : 0;
+        float s = sinf(a), co = cosf(a), t = 1.0f - co;
+        mat_identity(p);
+        p[0] = t*x*x + co;   p[1] = t*x*y + s*z;  p[2] = t*x*z - s*y;
+        p[4] = t*x*y - s*z;  p[5] = t*y*y + co;   p[6] = t*y*z + s*x;
+        p[8] = t*x*z + s*y;  p[9] = t*y*z - s*x;  p[10] = t*z*z + co;
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXMatrixRotationQuaternion(XCtx *c) {
+    u32 o = arg_i(c, 0), qp = arg_i(c, 1);
+    if (o && qp) {
+        float *q = fm4(qp), *p = fm4(o);
+        float x = q[0], y = q[1], z = q[2], w = q[3];
+        float xx = x*x, yy = y*y, zz = z*z, xy = x*y, xz = x*z, yz = y*z, wx = w*x, wy = w*y, wz = w*z;
+        mat_identity(p);
+        p[0] = 1.0f - 2.0f*(yy + zz); p[1] = 2.0f*(xy + wz);       p[2] = 2.0f*(xz - wy);
+        p[4] = 2.0f*(xy - wz);        p[5] = 1.0f - 2.0f*(xx + zz); p[6] = 2.0f*(yz + wx);
+        p[8] = 2.0f*(xz + wy);        p[9] = 2.0f*(yz - wx);        p[10] = 1.0f - 2.0f*(xx + yy);
+    }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXQuaternionMultiply(XCtx *c) {
+    u32 o = arg_i(c, 0), a = arg_i(c, 1), b = arg_i(c, 2);
+    if (o && a && b) {
+        float *p = fm4(o), *q = fm4(a), *r = fm4(b);
+        float x = q[3]*r[0] + q[0]*r[3] + q[1]*r[2] - q[2]*r[1];
+        float y = q[3]*r[1] - q[0]*r[2] + q[1]*r[3] + q[2]*r[0];
+        float z = q[3]*r[2] + q[0]*r[1] - q[1]*r[0] + q[2]*r[3];
+        float w = q[3]*r[3] - q[0]*r[0] - q[1]*r[1] - q[2]*r[2];
+        p[0] = x; p[1] = y; p[2] = z; p[3] = w;
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXQuaternionNormalize(XCtx *c) {
+    u32 o = arg_i(c, 0), qp = arg_i(c, 1);
+    if (o && qp) {
+        float *p = fm4(o), *q = fm4(qp);
+        float len = sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+        if (len > 0.0f) { p[0] = q[0]/len; p[1] = q[1]/len; p[2] = q[2]/len; p[3] = q[3]/len; }
+        else { p[0] = p[1] = p[2] = 0.0f; p[3] = 1.0f; }
+    }
+    c->eax = o; ret_std(c, 8);
+}
+static void imp_D3DXQuaternionRotationAxis(XCtx *c) {
+    u32 o = arg_i(c, 0), ap = arg_i(c, 1);
+    float a = *(float *)(xrc_mem + c->esp + 4 + 8);
+    if (o && ap) {
+        float *p = fm4(o), *v = fv3(ap);
+        float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        float s = sinf(a * 0.5f);
+        if (len == 0.0f) len = 1.0f;
+        p[0] = v[0]/len*s; p[1] = v[1]/len*s; p[2] = v[2]/len*s; p[3] = cosf(a * 0.5f);
+    }
+    c->eax = o; ret_std(c, 12);
+}
+static void imp_D3DXQuaternionSlerp(XCtx *c) {
+    u32 o = arg_i(c, 0), ap = arg_i(c, 1), bp = arg_i(c, 2);
+    float t = *(float *)(xrc_mem + c->esp + 4 + 12);
+    if (o && ap && bp) {
+        float *p = fm4(o), *a = fm4(ap), *b = fm4(bp);
+        double ax = a[0], ay = a[1], az = a[2], aw = a[3];
+        double bx = b[0], by = b[1], bz = b[2], bw = b[3];
+        double dot = ax*bx + ay*by + az*bz + aw*bw;
+        if (dot < 0.0) { bx = -bx; by = -by; bz = -bz; bw = -bw; dot = -dot; }
+        double s0, s1;
+        if (dot > 0.9995) { s0 = 1.0 - t; s1 = t; }
+        else { double th = acos(dot), sn = sin(th); s0 = sin((1.0 - t) * th) / sn; s1 = sin(t * th) / sn; }
+        p[0] = (float)(ax*s0 + bx*s1); p[1] = (float)(ay*s0 + by*s1);
+        p[2] = (float)(az*s0 + bz*s1); p[3] = (float)(aw*s0 + bw*s1);
+    }
+    c->eax = o; ret_std(c, 16);
+}
 
 typedef struct { const char *name; void (*fn)(XCtx *); } ImpEntry;
 
@@ -3210,6 +3773,30 @@ static const ImpEntry imp_table[] = {
     {"d3dx9_43.dll!D3DXCreateTextureFromFileInMemoryEx", imp_D3DXCreateTextureFromFileInMemoryEx},
     {"d3dx9_43.dll!D3DXCreateCubeTextureFromFileInMemoryEx", imp_D3DXCreateCubeTextureFromFileInMemoryEx},    {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
     {"d3dx9_43.dll!D3DXGetShaderConstantTable", imp_D3DXGetShaderConstantTable},
+    {"d3dx9_43.dll!D3DXVec3TransformNormal", imp_D3DXVec3TransformNormal},
+    {"d3dx9_43.dll!D3DXVec3TransformCoord", imp_D3DXVec3TransformCoord},
+    {"d3dx9_43.dll!D3DXVec3Normalize", imp_D3DXVec3Normalize},
+    {"d3dx9_43.dll!D3DXVec3Project", imp_D3DXVec3Project},
+    {"d3dx9_43.dll!D3DXMatrixIdentity", imp_D3DXMatrixIdentity},
+    {"d3dx9_43.dll!D3DXMatrixTranslation", imp_D3DXMatrixTranslation},
+    {"d3dx9_43.dll!D3DXMatrixScaling", imp_D3DXMatrixScaling},
+    {"d3dx9_43.dll!D3DXMatrixRotationX", imp_D3DXMatrixRotationX},
+    {"d3dx9_43.dll!D3DXMatrixRotationY", imp_D3DXMatrixRotationY},
+    {"d3dx9_43.dll!D3DXMatrixRotationZ", imp_D3DXMatrixRotationZ},
+    {"d3dx9_43.dll!D3DXMatrixRotationAxis", imp_D3DXMatrixRotationAxis},
+    {"d3dx9_43.dll!D3DXMatrixRotationQuaternion", imp_D3DXMatrixRotationQuaternion},
+    {"d3dx9_43.dll!D3DXMatrixTranspose", imp_D3DXMatrixTranspose},
+    {"d3dx9_43.dll!D3DXMatrixMultiply", imp_D3DXMatrixMultiply},
+    {"d3dx9_43.dll!D3DXMatrixInverse", imp_D3DXMatrixInverse},
+    {"d3dx9_43.dll!D3DXQuaternionMultiply", imp_D3DXQuaternionMultiply},
+    {"d3dx9_43.dll!D3DXQuaternionNormalize", imp_D3DXQuaternionNormalize},
+    {"d3dx9_43.dll!D3DXQuaternionRotationAxis", imp_D3DXQuaternionRotationAxis},
+    {"d3dx9_43.dll!D3DXQuaternionSlerp", imp_D3DXQuaternionSlerp},
+    {"ADVAPI32.dll!RegOpenKeyExA", imp_RegOpenKeyExA},
+    {"ADVAPI32.dll!RegCreateKeyExA", imp_RegCreateKeyExA},
+    {"ADVAPI32.dll!RegQueryValueExA", imp_RegQueryValueExA},
+    {"XINPUT1_3.dll!#2", imp_XInputGetState},
+    {"XINPUT1_3.dll!#3", imp_XInputSetState},
     {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
     {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
     {"d3d9.dll!D3DPERF_SetMarker", imp_D3DPERF_SetMarker},
@@ -3269,6 +3856,8 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!ClientToScreen", imp_ClientToScreen},
     {"USER32.dll!ScreenToClient", imp_ScreenToClient},
     {"USER32.dll!GetWindowTextA", imp_GetWindowTextA},
+    {"USER32.dll!GetKeyNameTextW", imp_GetKeyNameTextW},
+    {"USER32.dll!GetKeyNameTextA", imp_GetKeyNameTextA},
     {"USER32.dll!LoadIconA", imp_LoadIconA},
     {"USER32.dll!UnregisterClassA", imp_UnregisterClassA},
     {"USER32.dll!SetClassLongA", imp_SetClassLongA},
@@ -3290,6 +3879,7 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!InterlockedDecrement", imp_InterlockedDecrement},
     {"KERNEL32.dll!InterlockedExchange", imp_InterlockedExchange},
     {"KERNEL32.dll!InterlockedCompareExchange", imp_InterlockedCompareExchange},
+    {"KERNEL32.dll!InterlockedExchangeAdd", imp_InterlockedExchangeAdd},
     {"KERNEL32.dll!OutputDebugStringA", imp_OutputDebugStringA},
     {"KERNEL32.dll!HeapSetInformation", imp_HeapSetInformation},
     {"KERNEL32.dll!GetProcessHeap", imp_GetProcessHeap},
@@ -3346,6 +3936,7 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_controlfp_s", imp__controlfp_s},
     {"MSVCR100.dll!_controlfp", imp__controlfp},
     {"MSVCR100.dll!strftime", imp_strftime},
+    {"MSVCR100.dll!wcstombs", imp_wcstombs},
     {"MSVCR100.dll!_gmtime64_s", imp__gmtime64_s},
     {"MSVCR100.dll!_localtime64_s", imp__localtime64_s},
     {"MSVCR100.dll!_time64", imp__time64},
@@ -3367,6 +3958,16 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_CIpow", imp_CIpow},
     {"MSVCR100.dll!_CIcos", imp_CIcos},
     {"MSVCR100.dll!_CIfmod", imp_CIfmod},
+    {"MSVCR100.dll!__libm_sse2_sinf", imp_libm_sinf},
+    {"MSVCR100.dll!__libm_sse2_cosf", imp_libm_cosf},
+    {"MSVCR100.dll!__libm_sse2_tanf", imp_libm_tanf},
+    {"MSVCR100.dll!__libm_sse2_asinf", imp_libm_asinf},
+    {"MSVCR100.dll!__libm_sse2_acosf", imp_libm_acosf},
+    {"MSVCR100.dll!__libm_sse2_log10f", imp_libm_log10f},
+    {"MSVCR100.dll!__libm_sse2_powf", imp_libm_powf},
+    {"MSVCR100.dll!__libm_sse2_cos", imp_libm_cos},
+    {"MSVCR100.dll!__libm_sse2_pow", imp_libm_pow},
+    {"MSVCR100.dll!__libm_sse2_atan2", imp_libm_atan2},
     {"MSVCR100.dll!_beginthreadex", imp__beginthreadex},
     {"MSVCR100.dll!_beginthread", imp__beginthread},
     {"MSVCR100.dll!_endthreadex", imp__endthreadex},
@@ -3386,6 +3987,43 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!atoi", imp_atoi},
     {"MSVCR100.dll!strtol", imp_strtol},
     {"MSVCR100.dll!strstr", imp_strstr},
+    {"MSVCR100.dll!strrchr", imp_strrchr},
+    {"MSVCR100.dll!memchr", imp_memchr},
+    {"MSVCR100.dll!strpbrk", imp_strpbrk},
+    {"MSVCR100.dll!strtok", imp_strtok},
+    {"MSVCR100.dll!strtod", imp_strtod},
+    {"MSVCR100.dll!strtoul", imp_strtoul},
+    {"MSVCR100.dll!_strtoi64", imp__strtoi64},
+    {"MSVCR100.dll!getenv", imp_getenv},
+    {"MSVCR100.dll!srand", imp_srand},
+    {"MSVCR100.dll!rand", imp_rand},
+    {"MSVCR100.dll!div", imp_div},
+    {"MSVCR100.dll!ldiv", imp_ldiv},
+    {"MSVCR100.dll!isalpha", imp_isalpha},
+    {"MSVCR100.dll!isdigit", imp_isdigit},
+    {"MSVCR100.dll!isalnum", imp_isalnum},
+    {"MSVCR100.dll!isupper", imp_isupper},
+    {"MSVCR100.dll!islower", imp_islower},
+    {"MSVCR100.dll!isprint", imp_isprint},
+    {"MSVCR100.dll!isgraph", imp_isgraph},
+    {"MSVCR100.dll!isspace", imp_isspace},
+    {"MSVCR100.dll!isxdigit", imp_isxdigit},
+    {"MSVCR100.dll!__iob_func", imp__iob_func},
+    {"KERNEL32.dll!lstrlenA", imp_lstrlenA},
+    {"KERNEL32.dll!GlobalAlloc", imp_GlobalAlloc},
+    {"KERNEL32.dll!GlobalFree", imp_GlobalFree},
+    {"KERNEL32.dll!GlobalSize", imp_GlobalSize},
+    {"KERNEL32.dll!GetStdHandle", imp_GetStdHandle},
+    {"KERNEL32.dll!ExpandEnvironmentStringsA", imp_ExpandEnvironmentStringsA},
+    {"KERNEL32.dll!LoadLibraryA", imp_LoadLibraryA},
+    {"KERNEL32.dll!LoadLibraryExA", imp_LoadLibraryExA},
+    {"KERNEL32.dll!FreeLibrary", imp_FreeLibrary},
+    {"KERNEL32.dll!SuspendThread", imp_SuspendThread},
+    {"KERNEL32.dll!TerminateThread", imp_TerminateThread},
+    {"KERNEL32.dll!SleepEx", imp_SleepEx},
+    {"KERNEL32.dll!SetEndOfFile", imp_SetEndOfFile},
+    {"KERNEL32.dll!FormatMessageA", imp_FormatMessageA},
+    {"KERNEL32.dll!PeekNamedPipe", imp_PeekNamedPipe},
     {"MSVCR100.dll!_stricmp", imp__stricmp},
     {"MSVCR100.dll!_strnicmp", imp__strnicmp},
     {"MSVCR100.dll!toupper", imp_toupper},
@@ -3517,6 +4155,39 @@ static int trace_on(void) {
 static struct { u32 t, esp, ea; } g_etrace[8192];
 static unsigned g_en;
 void xrc_dispatch(XCtx *c, u32 t) {
+    if (g_pending_resume) {
+        HANDLE h = g_pending_resume;
+        g_pending_resume = 0;
+        ResumeThread(h);
+    }
+    {
+        static int fl = -1; static u32 last_bc, last_c0;
+        if (fl < 0) fl = getenv("XRC_WATCH") != 0;
+        if (fl) {
+            u32 bc = *(u32 *)(xrc_mem + 0x5bea8bc), c0 = *(u32 *)(xrc_mem + 0x5bea8c0);
+            if (bc != last_bc || c0 != last_c0) {
+                fprintf(stderr, "runtime: flags bc %u->%u c0 %u->%u at %08x (ret %08x, thread %08x)\n",
+                        last_bc, bc, last_c0, c0, t, *(u32 *)(xrc_mem + c->esp),
+                        g_self_thread ? g_self_thread->start : 0);
+                last_bc = bc; last_c0 = c0;
+            }
+        }
+    }
+    if (g_self_thread) {
+        g_self_thread->last_t = t; g_self_thread->last_esp = c->esp;
+        /* a short trace of the XAudio2 worker, so a startup check that fails
+         * names itself instead of leaving the main thread waiting forever */
+        if (getenv("XRC_WATCH") && g_self_thread->start == 0xc7bb20u && g_self_thread->trace_n < 120) {
+            const char *nm = "?";
+            if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
+                unsigned k = (t - IMP_BASE) / IMP_STRIDE;
+                if (k < imp_count) nm = imp_name[k];
+            }
+            fprintf(stderr, "runtime:   audio %3u call %08x %s (ret %08x)\n",
+                    g_self_thread->trace_n, t, nm, *(u32 *)(xrc_mem + c->esp));
+            g_self_thread->trace_n++;
+        }
+    }
     g_etrace[g_en % 8192].t = t; g_etrace[g_en % 8192].esp = c->esp; g_etrace[g_en % 8192].ea = *(u32 *)(xrc_mem + c->esp); g_en++;
     if (trace_on() && trace_n < 20000) {
         if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
@@ -3581,6 +4252,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
                 }
             }
             imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++;
+            if (i < IMP_MAX) imp_hist[i]++;
             if (!imp_seen[i]) { imp_seen[i] = 1; imp_first[imp_nfirst++] = i; }
             return;
         }
@@ -3595,6 +4267,19 @@ void xrc_dispatch(XCtx *c, u32 t) {
 
     fprintf(stderr, "runtime: a call to %08x: no function there (eip %08x, esp %08x, return %08x)\n", t, c->eip, c->esp, *(u32 *)(xrc_mem + c->esp));
         { u32 obj = c->esi, vt = *(u32 *)(xrc_mem + obj); fprintf(stderr, "  object %08x vtable %08x: %08x %08x %08x %08x %08x %08x\n", obj, vt, *(u32 *)(xrc_mem + vt), *(u32 *)(xrc_mem + vt + 4), *(u32 *)(xrc_mem + vt + 8), *(u32 *)(xrc_mem + vt + 12), *(u32 *)(xrc_mem + vt + 16), *(u32 *)(xrc_mem + vt + 20)); }
+    /* eip is only the last address a callee returned to, so name the calls that
+     * actually ran instead of guessing: the entry's `ea` is the return address
+     * pushed for it, which is the call site's own address + 5 or so. */
+    { unsigned shown = 0;
+      fprintf(stderr, "runtime: main-thread dispatch trace:\n");
+      for (unsigned i = g_en; i-- > 0 && shown < 16; ) {
+          u32 e = g_etrace[i % 8192].esp;
+          if (e < 0x00e00000u || e >= 0x00f00000u) continue;
+          fprintf(stderr, "runtime:   target %08x esp %08x return %08x\n",
+                  g_etrace[i % 8192].t, e, g_etrace[i % 8192].ea);
+          shown++;
+      }
+    }
     fflush(stderr);
     ExitProcess(3);
 }
@@ -3861,6 +4546,7 @@ int main(int argc, char **argv) {
 
     static XCtx c;
     memset(&c, 0, sizeof c);
+    g_main_tid = GetCurrentThreadId();
     c.esp = 0x00f00000u;
     *(u32 *)(((u8 *)(unsigned long long)XRC_FIXED_BASE) + c.esp) = 0; /* return address: nothing has it */
     c.fcw = 0x37f;
@@ -3870,12 +4556,19 @@ int main(int argc, char **argv) {
     XFn f = translation_of(entry);
     if (!f) die("no translation of the entry point %08x", entry);
     if (getenv("XRC_WATCH")) CreateThread(0, 0, watchdog, 0, 0, 0);
+    g_main_ctx = &c;
     if (getenv("XRC_STUBINFO")) {
         unsigned i = (0xfe000370u - VTB_BASE) / VTB_STRIDE;
         fprintf(stderr, "runtime: stub 0xfe000370 = index %u, handler %s\n", i,
                 vtb_fn[i] == vtb_iface2 ? "iface2 (pops 12)" :
                 vtb_fn[i] == vtb_iface3 ? "iface3 (pops 16)" :
                 vtb_fn[i] == vtb_zero0 ? "zero0 (pops 4)" : "other");
+        fprintf(stderr, "runtime: vtable bases: streambuf %u ios %u user %u iface %u client %u\n",
+                (unsigned)((*(u32 *)(xrc_mem + g_vt_streambuf) - VTB_BASE) / VTB_STRIDE),
+                (unsigned)((*(u32 *)(xrc_mem + g_vt_ios) - VTB_BASE) / VTB_STRIDE),
+                (unsigned)((*(u32 *)(xrc_mem + *(u32 *)(xrc_mem + g_steam_user)) - VTB_BASE) / VTB_STRIDE),
+                (unsigned)((*(u32 *)(xrc_mem + *(u32 *)(xrc_mem + g_fake_iface)) - VTB_BASE) / VTB_STRIDE),
+                (unsigned)((*(u32 *)(xrc_mem + *(u32 *)(xrc_mem + g_steam_client)) - VTB_BASE) / VTB_STRIDE));
     }
     if (getenv("XRC_IMPNAMES")) for (unsigned i = 236; i < 248 && i < imp_count; i++) fprintf(stderr, "runtime: imp[%u] = %s\n", i, imp_name[i]);
     fprintf(stderr, "step: calling entry\
