@@ -168,6 +168,8 @@ static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
+void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
+
 void xrc_probe(u32 a) { fprintf(stderr, "runtime: probe [%08x] = %08x\n", a, *(u32 *)(xrc_mem + a)); }
 void xrc_mark(int n) { fprintf(stderr, "runtime: mark %d\n", n); }
 /* ---- the host window ----

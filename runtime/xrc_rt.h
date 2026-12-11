@@ -59,5 +59,6 @@ static inline void xrc_copy_dw(u32 d, u32 s, u32 n) {
 /* a debug marker a hand-instrumented page can call (see docs/state.md) */
 void xrc_mark(int n);
 void xrc_probe(u32 a);
+void xrc_ret(u32 v);
 
 #endif
