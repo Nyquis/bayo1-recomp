@@ -3447,7 +3447,17 @@ void xrc_imp_enter(u32 slot) { (void)slot; }
 void xrc_preempt_n(XCtx *c) { c->pre_n = 0; }
 void xrc_spin_yield(void) { SwitchToThread(); }
 
-void xrc_bad_return(XCtx *c, u32 t) { fprintf(stderr, "runtime: call to %08x returned to %08x, expected %08x (esp %08x)\n", t, c->eip, *(u32 *)(xrc_mem + c->esp), c->esp); fflush(stderr); ExitProcess(4); }
+void xrc_bad_return(XCtx *c, u32 t) {
+    fprintf(stderr, "runtime: call to %08x returned to %08x, expected %08x (esp %08x)\n", t, c->eip, *(u32 *)(xrc_mem + c->esp), c->esp);
+    /* The usual cause is an import whose pop count does not match its calling
+     * convention, so name the imports that ran last. */
+    fprintf(stderr, "runtime: last imports before that:\n");
+    unsigned have = imp_ring_n < 12u ? imp_ring_n : 12u;
+    for (unsigned i = imp_ring_n - have; i < imp_ring_n; i++)
+        fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
+    fflush(stderr);
+    ExitProcess(4);
+}
 void xrc_stack_bad(XCtx *c, u32 t, u32 esp, u32 want) { (void)c; (void)esp; die("stack unbalanced after a call to %08x", t); }
 void xrc_ud(XCtx *c, u32 a) { (void)c; die("undefined or privileged instruction at %08x", a); }
 void xrc_flbad(u32 a) { die("flag mismatch at %08x", a); }
