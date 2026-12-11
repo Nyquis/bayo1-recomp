@@ -165,6 +165,28 @@ static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
+static void imp_AdjustWindowRect(XCtx *c) { s32 *r = (s32 *)arg_p(c, 0); r[2] += 8; r[3] += 31; c->eax = 1; ret_std(c, 12); }
+
+static void imp_GetWindowRect(XCtx *c) {
+    s32 *r = (s32 *)arg_p(c, 1);
+    r[0] = 0; r[1] = 0; r[2] = 1280; r[3] = 720;
+    c->eax = 1;
+    ret_std(c, 8);
+}
+
+static void imp_GetClientRect(XCtx *c) {
+    s32 *r = (s32 *)arg_p(c, 1);
+    r[0] = 0; r[1] = 0; r[2] = 1280; r[3] = 720;
+    c->eax = 1;
+    ret_std(c, 8);
+}
+
+static void imp_GetSystemMetrics(XCtx *c) {
+    u32 i = arg_i(c, 0);
+    c->eax = (i == 0) ? 1920u : (i == 1) ? 1080u : 0u;
+    ret_std(c, 4);
+}
+static void imp_SetCriticalSectionSpinCount(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 
 static void imp_SetUnhandledExceptionFilter(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_UnhandledExceptionFilter(XCtx *c) { c->eax = 1; ret_std(c, 4); }
@@ -671,6 +693,19 @@ static void imp__controlfp(XCtx *c) {
 static void imp__onexit(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
 static void imp__atexit(XCtx *c) { c->eax = arg_i(c, 0) ? 0 : 0; ret_cdecl(c); }
 
+/* ---- steam_api: the flat C API, cdecl ---- */
+static void imp_SteamAPI_RegisterCallback(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_UnregisterCallback(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_RegisterCallResult(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_UnregisterCallResult(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_RunCallbacks(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_Init(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
     u32 old = arg_i(c, 0), n = arg_i(c, 1);
@@ -738,6 +773,11 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!LeaveCriticalSection", imp_LeaveCriticalSection},
     {"KERNEL32.dll!DeleteCriticalSection", imp_DeleteCriticalSection},
     {"KERNEL32.dll!Sleep", imp_Sleep},
+    {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
+    {"USER32.dll!AdjustWindowRect", imp_AdjustWindowRect},
+    {"USER32.dll!GetWindowRect", imp_GetWindowRect},
+    {"USER32.dll!GetClientRect", imp_GetClientRect},
+    {"USER32.dll!GetSystemMetrics", imp_GetSystemMetrics},
     {"KERNEL32.dll!SetUnhandledExceptionFilter", imp_SetUnhandledExceptionFilter},
     {"KERNEL32.dll!UnhandledExceptionFilter", imp_UnhandledExceptionFilter},
     {"KERNEL32.dll!InterlockedIncrement", imp_InterlockedIncrement},
@@ -769,6 +809,17 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!TlsFree", imp_TlsFree},
     {"KERNEL32.dll!TlsSetValue", imp_TlsSetValue},
     {"KERNEL32.dll!TlsGetValue", imp_TlsGetValue},
+    {"steam_api.dll!SteamAPI_RegisterCallback", imp_SteamAPI_RegisterCallback},
+    {"steam_api.dll!SteamAPI_UnregisterCallback", imp_SteamAPI_UnregisterCallback},
+    {"steam_api.dll!SteamAPI_RegisterCallResult", imp_SteamAPI_RegisterCallResult},
+    {"steam_api.dll!SteamAPI_UnregisterCallResult", imp_SteamAPI_UnregisterCallResult},
+    {"steam_api.dll!SteamAPI_RunCallbacks", imp_SteamAPI_RunCallbacks},
+    {"steam_api.dll!SteamAPI_Init", imp_SteamAPI_Init},
+    {"steam_api.dll!SteamAPI_Shutdown", imp_SteamAPI_Shutdown},
+    {"steam_api.dll!SteamAPI_GetHSteamPipe", imp_SteamAPI_GetHSteamPipe},
+    {"steam_api.dll!SteamAPI_GetHSteamUser", imp_SteamAPI_GetHSteamUser},
+    {"steam_api.dll!SteamAPI_RestartAppIfNecessary", imp_SteamAPI_RestartAppIfNecessary},
+    {"steam_api.dll!SteamInternal_CreateInterface", imp_SteamInternal_CreateInterface},
     {"MSVCR100.dll!malloc", imp_malloc},
     {"MSVCR100.dll!sprintf_s", imp_sprintf_s},
     {"MSVCR100.dll!__set_app_type", imp___set_app_type},
@@ -842,8 +893,8 @@ static int trace_on(void) {
 }
 
 void xrc_dispatch(XCtx *c, u32 t) {
-    if (trace_on() && trace_n < 200) {
-        if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from eip %08x esp %08x\n", trace_n, t, c->eip, c->esp);
+    if (trace_on() && trace_n < 1000) {
+        if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
         trace_n++;
     }
     XFn f = translation_of(t);

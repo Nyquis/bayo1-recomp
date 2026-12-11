@@ -30,32 +30,33 @@ runtime: a call to 00000000: no function there (return 00c6eafa)
 
 ## The current blocker
 
-Execution reaches `WinMain` (`0x0049E870`) and the CRT's initialisers now run
-(`_initterm(0x00d9d6b8, 0x00d9d6c8)`: 3 entries). It then dies on
+C++ construction works: the global that started this hunt (`0x05A57944`) is
+constructed by initialiser `0x00D7C740`, and the run now reaches Steam
+initialisation and then the game's own **window creation**:
 
 ```
-a call to 004427a8: no function there (esp 00efff54, return 050a57d0)
+object 05a57944 initialised by initialiser at 00d7c740
+runtime: import not implemented: USER32.dll!SetWindowPos (eip 00c5665f)
 ```
 
-`0x004427A8` is the **epilogue** of the function that ends at `0x004427AA`
-(`pop esi; pop ebx; ret`) and appears **nowhere in the image as a value**
-(0 references). So it is a *computed* target: a bad function pointer or a
-partially-written object, not a missing translation. Adding it to the function
-map splits a real function and makes things worse — tried, reverted.
+Two root causes were fixed to get here:
 
-Next, in order:
+1. **Sections were mapped at RVA, not ImageBase + RVA** (4 MB low). That is why
+   the CRT's initialiser table read as zeros.
+2. **Ghidra's function bodies can stop before a shared epilogue**, so `xrc`
+   emitted "falls through to <addr>" trampolines into the middle of one. The
+   export now sizes each function to the next function's entry.
 
-1. ~~Log the three initialiser addresses~~ **Done (2026-12-11).** 23
-   initialisers run; the last is `0x00D7B390`, which constructs the global at
-   **`0x50A57D0`** through the constructor `0x00442D60`.
-2. `0x00442D60` builds sub-objects at `+0x4C4` (16 of them), `+0x5C4`,
-   `+0x774`, `+0x1038`, `+0x18FC`, calling `0x00442740` for each. The bad
-   pointer appears inside that chain — and the bogus return address equals the
-   object's own base (`0x50A57D0`), which is a return-address/stack mixup, not
-   a missing function.
-3. Instrument the calls inside `0x00442740` (esp and eip per call) and compare
-   against the disassembly; also check the helper `0x00C5C2D0` it calls
-   repeatedly for a mistranslation.
+Next:
+
+1. `USER32`: `SetWindowPos` is the current stop; after it comes
+   `CreateWindowExA` and the message loop. This is the point where a real host
+   window has to exist, because DXVK will need an `HWND`.
+2. `SteamInternal_CreateInterface` returns 0 today. The game registers
+   callbacks through it, so a fake `ISteamUser`/`ISteamUserStats` will be
+   needed before achievements or stats are touched.
+3. 2 "falls through" trampolines remain in the translation; each is a candidate
+   for the same truncated-size class of bug.
 4. `GetProcAddress` / `LoadLibraryA` still return 0 — keep both in mind.
 
 ## Commands
