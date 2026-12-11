@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "xrc_rt.h"
 
@@ -165,6 +166,53 @@ static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
+/* ---- USER32: enough window surface for the game to set up its renderer ----
+ * A fake HWND/HDC for now. DXVK will need a real window, which is the next
+ * step; until the game asks for a device, these only have to be consistent. */
+#define FAKE_HWND 0x00010001u
+#define FAKE_HDC  0x00020001u
+
+/* ---- ole32: COM is initialised but nothing is created yet ---- */
+static u32 g_co_init;
+
+/* ---- d3d9: D3DPERF markers are no-ops; the device itself is next ---- */
+static void imp_D3DPERF_BeginEvent(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
+static void imp_CoInitializeEx(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 8); }
+static void imp_CoInitialize(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 4); }
+static void imp_OleInitialize(XCtx *c) { g_co_init = 1; c->eax = 0; ret_std(c, 4); }
+static void imp_CoUninitialize(XCtx *c) { g_co_init = 0; ret_std(c, 0); }
+static void imp_CoCreateInstance(XCtx *c) {
+    u32 ppv = arg_i(c, 4);
+    if (ppv) *(u32 *)(xrc_mem + ppv) = 0;
+    c->eax = 0x80004005u; /* E_FAIL: nothing is registered */
+    ret_std(c, 20);
+}
+static void imp_CoTaskMemAlloc(XCtx *c) {
+    void *p = galloc(arg_i(c, 0) ? arg_i(c, 0) : 1);
+    c->eax = (u32)((u8 *)p - xrc_mem);
+    ret_std(c, 4);
+}
+static void imp_CoTaskMemFree(XCtx *c) { ret_std(c, 4); }
+static void imp_SetWindowPos(XCtx *c) { c->eax = 1; ret_std(c, 28); }
+static void imp_ShowWindow(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_UpdateWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_CreateWindowExA(XCtx *c) { c->eax = FAKE_HWND; ret_std(c, 48); }
+static void imp_RegisterClassExA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }
+static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+static void imp_GetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_SetWindowTextA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_PeekMessageA(XCtx *c) { c->eax = 0; ret_std(c, 20); }
+static void imp_TranslateMessage(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_DispatchMessageA(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_PostQuitMessage(XCtx *c) { ret_std(c, 4); }
+static void imp_LoadCursorA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_SetCursor(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_ShowCursor(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_GetSystemMetrics2(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_AdjustWindowRect(XCtx *c) { s32 *r = (s32 *)arg_p(c, 0); r[2] += 8; r[3] += 31; c->eax = 1; ret_std(c, 12); }
 
 static void imp_GetWindowRect(XCtx *c) {
@@ -699,12 +747,49 @@ static void imp_SteamAPI_UnregisterCallback(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RegisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_UnregisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RunCallbacks(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_Init(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_SteamAPI_Init(XCtx *c) { c->eax = 0; ret_cdecl(c); } /* offline: no interfaces are provided */
 static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
 static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+
+static void fill_tm(u32 dst, const struct tm *t) {
+    s32 *p = (s32 *)(xrc_mem + dst);
+    p[0] = t->tm_sec; p[1] = t->tm_min; p[2] = t->tm_hour;
+    p[3] = t->tm_mday; p[4] = t->tm_mon; p[5] = t->tm_year;
+    p[6] = t->tm_wday; p[7] = t->tm_yday; p[8] = t->tm_isdst;
+}
+
+static void imp_strftime(XCtx *c) {
+    u32 dst = arg_i(c, 0), max = arg_i(c, 1), fmt = arg_i(c, 2), ptm = arg_i(c, 3);
+    struct tm t;
+    s32 *p = (s32 *)(xrc_mem + ptm);
+    memset(&t, 0, sizeof t);
+    t.tm_sec = p[0]; t.tm_min = p[1]; t.tm_hour = p[2];
+    t.tm_mday = p[3]; t.tm_mon = p[4]; t.tm_year = p[5];
+    t.tm_wday = p[6]; t.tm_yday = p[7]; t.tm_isdst = p[8];
+    c->eax = (u32)strftime((char *)(xrc_mem + dst), max, (const char *)(xrc_mem + fmt), &t);
+    ret_cdecl(c);
+}
+static void imp__gmtime64_s(XCtx *c) {
+    u32 ptm = arg_i(c, 1), pt = arg_i(c, 2);
+    time_t t = (time_t)*(s64 *)(xrc_mem + pt);
+    struct tm *g = gmtime(&t);
+    if (ptm && g) fill_tm(ptm, g);
+    c->eax = 0;
+    ret_cdecl(c);
+}
+
+static void imp__localtime64_s(XCtx *c) {
+    u32 ptm = arg_i(c, 1), pt = arg_i(c, 2);
+    time_t t = (time_t)*(s64 *)(xrc_mem + pt);
+    struct tm *g = localtime(&t);
+    if (ptm && g) fill_tm(ptm, g);
+    c->eax = 0;
+    ret_cdecl(c);
+}
+static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
@@ -774,6 +859,33 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!DeleteCriticalSection", imp_DeleteCriticalSection},
     {"KERNEL32.dll!Sleep", imp_Sleep},
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
+    {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
+    {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
+    {"d3d9.dll!D3DPERF_SetMarker", imp_D3DPERF_SetMarker},
+    {"ole32.dll!CoInitializeEx", imp_CoInitializeEx},
+    {"ole32.dll!CoInitialize", imp_CoInitialize},
+    {"ole32.dll!OleInitialize", imp_OleInitialize},
+    {"ole32.dll!CoUninitialize", imp_CoUninitialize},
+    {"ole32.dll!CoCreateInstance", imp_CoCreateInstance},
+    {"ole32.dll!CoTaskMemAlloc", imp_CoTaskMemAlloc},
+    {"ole32.dll!CoTaskMemFree", imp_CoTaskMemFree},
+    {"USER32.dll!SetWindowPos", imp_SetWindowPos},
+    {"USER32.dll!ShowWindow", imp_ShowWindow},
+    {"USER32.dll!UpdateWindow", imp_UpdateWindow},
+    {"USER32.dll!CreateWindowExA", imp_CreateWindowExA},
+    {"USER32.dll!RegisterClassExA", imp_RegisterClassExA},
+    {"USER32.dll!GetDC", imp_GetDC},
+    {"USER32.dll!ReleaseDC", imp_ReleaseDC},
+    {"USER32.dll!SetWindowLongA", imp_SetWindowLongA},
+    {"USER32.dll!GetWindowLongA", imp_GetWindowLongA},
+    {"USER32.dll!SetWindowTextA", imp_SetWindowTextA},
+    {"USER32.dll!PeekMessageA", imp_PeekMessageA},
+    {"USER32.dll!TranslateMessage", imp_TranslateMessage},
+    {"USER32.dll!DispatchMessageA", imp_DispatchMessageA},
+    {"USER32.dll!PostQuitMessage", imp_PostQuitMessage},
+    {"USER32.dll!LoadCursorA", imp_LoadCursorA},
+    {"USER32.dll!SetCursor", imp_SetCursor},
+    {"USER32.dll!ShowCursor", imp_ShowCursor},
     {"USER32.dll!AdjustWindowRect", imp_AdjustWindowRect},
     {"USER32.dll!GetWindowRect", imp_GetWindowRect},
     {"USER32.dll!GetClientRect", imp_GetClientRect},
@@ -836,6 +948,10 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!__getmainargs", imp___getmainargs},
     {"MSVCR100.dll!_controlfp_s", imp__controlfp_s},
     {"MSVCR100.dll!_controlfp", imp__controlfp},
+    {"MSVCR100.dll!strftime", imp_strftime},
+    {"MSVCR100.dll!_gmtime64_s", imp__gmtime64_s},
+    {"MSVCR100.dll!_localtime64_s", imp__localtime64_s},
+    {"MSVCR100.dll!_time64", imp__time64},
     {"MSVCR100.dll!_onexit", imp__onexit},
     {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},

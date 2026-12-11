@@ -30,33 +30,33 @@ runtime: a call to 00000000: no function there (return 00c6eafa)
 
 ## The current blocker
 
-C++ construction works: the global that started this hunt (`0x05A57944`) is
-constructed by initialiser `0x00D7C740`, and the run now reaches Steam
-initialisation and then the game's own **window creation**:
+The game now reaches its renderer setup. Current stop:
 
 ```
 object 05a57944 initialised by initialiser at 00d7c740
-runtime: import not implemented: USER32.dll!SetWindowPos (eip 00c5665f)
+runtime: import not implemented: MSVCP100.dll!??0?$basic_ios@D@...
 ```
 
-Two root causes were fixed to get here:
+That is `std::basic_ios<char>::basic_ios(void)` — the game has passed window
+creation, COM initialisation, Steam, D3DPERF markers and the C time functions,
+and is now constructing its C++ iostream logging layer. After this comes
+`Direct3DCreate9Ex`.
 
-1. **Sections were mapped at RVA, not ImageBase + RVA** (4 MB low). That is why
-   the CRT's initialiser table read as zeros.
-2. **Ghidra's function bodies can stop before a shared epilogue**, so `xrc`
-   emitted "falls through to <addr>" trampolines into the middle of one. The
-   export now sizes each function to the next function's entry.
+Steam is deliberately **offline**: `SteamAPI_Init` returns 0. Returning success
+while providing no interfaces made the game dereference a null singleton; with
+no Steam it takes its offline path and continues.
 
 Next:
 
-1. `USER32`: `SetWindowPos` is the current stop; after it comes
-   `CreateWindowExA` and the message loop. This is the point where a real host
-   window has to exist, because DXVK will need an `HWND`.
-2. `SteamInternal_CreateInterface` returns 0 today. The game registers
-   callbacks through it, so a fake `ISteamUser`/`ISteamUserStats` will be
-   needed before achievements or stats are touched.
-3. 2 "falls through" trampolines remain in the translation; each is a candidate
-   for the same truncated-size class of bug.
+1. **MSVCP100 iostreams** (38 imports): `basic_ios`, `basic_streambuf`,
+   `basic_ostream::operator<<` for int/unsigned/short/uint64, `endl`, `setw`,
+   `clear`, `setstate`. This is MSVC 2010's ABI, so it needs a small shim with
+   the real layout, not a stub: the operators return `*this` and the objects
+   are constructed by the game.
+2. Then `d3d9.dll!Direct3DCreate9Ex`, marshalled onto DXVK.
+3. Two "falls through" trampolines remain; one bogus Ghidra function
+   (`0x00414302`, no callers or jumps) was removed from the map to get past a
+   return-address check. The exporter should learn to spot these instead.
 4. `GetProcAddress` / `LoadLibraryA` still return 0 — keep both in mind.
 
 ## Commands
