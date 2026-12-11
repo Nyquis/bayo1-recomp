@@ -203,10 +203,13 @@ void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
 void xrc_probe(u32 a) { fprintf(stderr, "runtime: probe [%08x] = %08x\n", a, *(u32 *)(xrc_mem + a)); }
 void xrc_mark(int n) { fprintf(stderr, "runtime: mark %d\n", n); }
 /* ---- WINMM: the timer resolution calls, nothing else ---- */
-/* The save folder: a guest-visible path until the file APIs exist. */
+/* The save folder. It must be a directory that exists and is writable, or the
+ * game cannot load or create system_data and sits on a black screen. It lives
+ * under work/ (ignored) so nothing is written to the install or to C:\ root. */
+static char g_save_root[MAX_PATH] = "C:\\Bayonetta";
 static void imp_SHGetSpecialFolderPathA(XCtx *c) {
     u32 dst = arg_i(c, 1);
-    const char *p = "C:\\Bayonetta";
+    const char *p = g_save_root;
     if (dst) memcpy(xrc_mem + dst, p, strlen(p) + 1);
     c->eax = 1;
     ret_std(c, 16);
@@ -386,9 +389,18 @@ static void imp_WaitForSingleObject(XCtx *c) {
      * job it believes has completed. */
     if (getenv("XRC_WATCH") && ms == 0xffffffffu) {
         static unsigned n;
-        if (n++ < 64) fprintf(stderr, "runtime: WFS(%08x, INF) from %08x (caller %08x) -> %s%s\n", gh,
-                              *(u32 *)(xrc_mem + c->esp), *(u32 *)(xrc_mem + c->esp + 4),
-                              t ? "thread start " : "handle ", h ? "found" : "UNKNOWN");
+        if (n++ < 8) {
+            fprintf(stderr, "runtime: WFS(%08x) from %08x chain:", gh, *(u32 *)(xrc_mem + c->esp));
+            u32 ebp = c->ebp;
+            for (int k = 0; k < 14 && ebp >= 0x00e00000u && ebp < 0x00f00000u; k++) {
+                u32 ra = *(u32 *)(xrc_mem + ebp + 4);
+                fprintf(stderr, " %08x", ra);
+                u32 next = *(u32 *)(xrc_mem + ebp);
+                if (next <= ebp) break;
+                ebp = next;
+            }
+            fprintf(stderr, "\n");
+        }
     }
     c->eax = h ? (u32)WaitForSingleObject(h, ms) : 0xffffffffu;
     ret_std(c, 8);
@@ -1403,6 +1415,7 @@ static void dev_method(XCtx *c) {
     case D3D_SLOT(IDirect3DDevice9ExVtbl, Clear): {
         u32 rects = DARG(1);
         float z = *(float *)(xrc_mem + c->esp + 4 * (1 + 4));
+        if (dbg()) { static unsigned cn; if (cn++ < 8) fprintf(stderr, "runtime: Clear flags %x color %08x rects %u\n", DARG(0), DARG(3), rects); }
         c->eax = (u32)d->lpVtbl->Clear(d, (DWORD)DARG(0),
                                        rects ? (const D3DRECT *)(xrc_mem + rects) : 0,
                                        (DWORD)DARG(2), (D3DCOLOR)DARG(3), z,
@@ -1627,6 +1640,13 @@ static void dev_method(XCtx *c) {
         if (slot < DEV_SLOT_COUNT && !dev_manual[slot]) {
             void **vt = *(void ***)d;
             c->eax = forward(c, vt[slot], d, dev_args[slot], dev_in[slot], dev_ptr[slot]);
+            if (dbg() && slot < DEV_SLOT_COUNT &&
+                (!strcmp(dev_names[slot], "StretchRect") || !strcmp(dev_names[slot], "GetBackBuffer"))) {
+                static unsigned sn, gn;
+                if ((!strcmp(dev_names[slot], "StretchRect") && sn++ < 8) ||
+                    (!strcmp(dev_names[slot], "GetBackBuffer") && gn++ < 8))
+                    fprintf(stderr, "runtime: %s -> %08x\n", dev_names[slot], c->eax);
+            }
             ret_std(c, 4 * (1 + dev_args[slot]));
             break;
         }
@@ -2695,7 +2715,9 @@ static const char *gp(XCtx *c, int i) { return (const char *)(xrc_mem + arg_i(c,
 static void imp_CreateFileA(XCtx *c) {
     const char *path = gp(c, 0);
     HANDLE h = CreateFileA(path, arg_i(c, 1), arg_i(c, 2), 0, arg_i(c, 4), arg_i(c, 5), 0);
-    static unsigned n; if (dbg() && n++ < 24) fprintf(stderr, "runtime: CreateFileA \"%s\" -> %s\n", path, h == INVALID_HANDLE_VALUE ? "fail" : "ok");
+    static unsigned n; if (dbg() && n++ < 24) fprintf(stderr, "runtime: CreateFileA \"%s\" want %08x share %08x disp %u -> %s (%lu)\n",
+        path, arg_i(c, 1), arg_i(c, 2), arg_i(c, 4), h == INVALID_HANDLE_VALUE ? "fail" : "ok",
+        h == INVALID_HANDLE_VALUE ? (unsigned long)GetLastError() : 0UL);
     if (h == INVALID_HANDLE_VALUE) g_last_error = (u32)GetLastError();
     c->eax = fh_add(h);
     ret_std(c, 28);
@@ -2857,6 +2879,7 @@ static void imp_FindNextFileA(XCtx *c) {
     WIN32_FIND_DATAA fd;
     if (!h) { g_last_error = 6; c->eax = 0; ret_std(c, 8); return; }
     c->eax = (u32)FindNextFileA(h, &fd);
+    static unsigned nn; if (dbg() && nn++ < 40) fprintf(stderr, "runtime: FindNextFile -> %s\n", c->eax ? fd.cFileName : "(end)");
     if (c->eax) memcpy(arg_p(c, 1), &fd, sizeof fd);
     else g_last_error = (u32)GetLastError();
     ret_std(c, 8);
@@ -3469,17 +3492,29 @@ static DWORD WINAPI watchdog(LPVOID p) {
                     *(u32 *)(xrc_mem + 0x5bea8b8), *(u32 *)(xrc_mem + 0x5bea8bc),
                     *(u32 *)(xrc_mem + 0x5bea8c0), *(u32 *)(xrc_mem + 0x5bea8c4));
             {
+                static u32 prev_dev[DEV_SLOT_COUNT];
                 unsigned shown = 0;
                 for (unsigned k = 0; k < 12; k++) {
                     unsigned best = 0, bestn = 0;
-                    for (unsigned s = 0; s < DEV_SLOT_COUNT; s++)
-                        if (g_dev_slot_n[s] > bestn) { bestn = g_dev_slot_n[s]; best = s; }
+                    for (unsigned s = 0; s < DEV_SLOT_COUNT; s++) {
+                        u32 d = g_dev_slot_n[s] - prev_dev[s];
+                        if (d > bestn) { bestn = d; best = s; }
+                    }
                     if (!bestn) break;
                     fprintf(stderr, "runtime:   device %6u %s\n", bestn, dev_names[best]);
-                    g_dev_slot_n[best] = 0;
+                    prev_dev[best] = g_dev_slot_n[best];
                     shown++;
                 }
                 (void)shown;
+                for (unsigned s = 0; s < DEV_SLOT_COUNT; s++) prev_dev[s] = g_dev_slot_n[s];
+                for (unsigned s = 0; s < DEV_SLOT_COUNT; s++) {
+                    const char *nm = dev_names[s];
+                    if (!strcmp(nm, "Present") || !strcmp(nm, "PresentEx") || !strcmp(nm, "EndScene") ||
+                        !strcmp(nm, "BeginScene") || !strcmp(nm, "DrawIndexedPrimitive") ||
+                        !strcmp(nm, "DrawPrimitive") || !strcmp(nm, "DrawIndexedPrimitiveUP") ||
+                        !strcmp(nm, "DrawPrimitiveUP"))
+                        fprintf(stderr, "runtime:   total %-22s %u\n", nm, g_dev_slot_n[s]);
+                }
             }
             if (g_main_hi) {
                 fprintf(stderr, "runtime:   main calls:");
@@ -4602,6 +4637,23 @@ int main(int argc, char **argv) {
         DWORD n = GetFullPathNameA(argv[1], sizeof full, full, 0);
         if (n && n < sizeof full) memcpy(g_exe_path, full, n + 1);
         else snprintf(g_exe_path, sizeof g_exe_path, "%s", argv[1]);
+        /* save root: work/save next to this executable, plus the Bayonetta
+         * subdirectory the game appends on its own. Derived from our own module,
+         * never from the guest exe path: the install is read-only. */
+        char dir[1024] = "";
+        char self[1024];
+        DWORD sn = GetModuleFileNameA(0, self, sizeof self);
+        if (sn) {
+            snprintf(dir, sizeof dir, "%s", self);
+            char *slash = strrchr(dir, '\\');
+            if (slash) *slash = 0; else dir[0] = 0;
+        }
+        snprintf(g_save_root, sizeof g_save_root, "%s\\save", dir);
+        CreateDirectoryA(g_save_root, 0);
+        char sub[MAX_PATH];
+        snprintf(sub, sizeof sub, "%s\\Bayonetta", g_save_root);
+        CreateDirectoryA(sub, 0);
+        fprintf(stderr, "runtime: save root %s\n", g_save_root);
     }
 
     fprintf(stderr, "step: start\
