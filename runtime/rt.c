@@ -2994,9 +2994,10 @@ static void imp_exit(XCtx *c) {
     fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
     /* The ring holds four thousand entries; dumping all of them buries
      * everything else. The tail is what matters. */
-    unsigned have = imp_ring_n < 40u ? imp_ring_n : 40u;
-    fprintf(stderr, "runtime: last imports (%u of %u):\n", have, imp_ring_n);
-    for (unsigned i = imp_ring_n - have; i < imp_ring_n; i++)
+    unsigned top = imp_ring_n;
+    unsigned have = top < 40u ? top : 40u;
+    fprintf(stderr, "runtime: last imports (%u of %u):\n", have, top);
+    for (unsigned i = top - have; i < top; i++)
         fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
     fatal_exit(arg_i(c, 0));
 }
@@ -3464,9 +3465,13 @@ void xrc_bad_return(XCtx *c, u32 t) {
     fprintf(stderr, "runtime: call to %08x returned to %08x, expected %08x (esp %08x)\n", t, c->eip, *(u32 *)(xrc_mem + c->esp), c->esp);
     /* The usual cause is an import whose pop count does not match its calling
      * convention, so name the imports that ran last. */
+    /* Snapshot the count: imp_ring_n is live, and other guest threads keep
+     * incrementing it, so a loop against it never terminates. That is what made
+     * every recent "hang" a hang. */
+    unsigned top = imp_ring_n;
+    unsigned have = top < 12u ? top : 12u;
     fprintf(stderr, "runtime: last imports before that:\n");
-    unsigned have = imp_ring_n < 12u ? imp_ring_n : 12u;
-    for (unsigned i = imp_ring_n - have; i < imp_ring_n; i++)
+    for (unsigned i = top - have; i < top; i++)
         fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
     fatal_exit(4);
 }
