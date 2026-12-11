@@ -56,4 +56,7 @@ static inline void xrc_copy_dw(u32 d, u32 s, u32 n) {
 #define XRC_RETURN_D(n) XRC_RETURN(n)
 #define XRC_RETURNXD(n) XRC_RETURNX(n)
 
+/* a debug marker a hand-instrumented page can call (see docs/state.md) */
+void xrc_mark(int n);
+
 #endif
