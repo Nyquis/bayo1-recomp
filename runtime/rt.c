@@ -638,28 +638,114 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
  * argument count and whether the boundary actually differs. */
 #include "d3d9_slots.h"
 
-/* Forward a method that needs no marshalling: the guest's arguments *are* the
- * host's. Guest memory is a real buffer at a fixed address and the D3D structs
- * measured identical on both sides (docs/d3d-boundary.md), so only the
- * methods naming an interface, an HWND or a float need their own code. */
-static u32 fwd_call(void *fn, void *self, XCtx *c, unsigned n) {
-#define A(i) arg_i(c, 1 + (i))
+/* Forward a method whose boundary does not differ. Arguments are gathered from
+ * the guest stack; any that the generator flagged as an interface pointer are
+ * translated from the guest object to the host interface it wraps. */
+static u32 fwd_call(void *fn, void *self, const u32 *a, unsigned n) {
     switch (n) {
     case 0: return ((u32 (*)(void *))fn)(self);
-    case 1: return ((u32 (*)(void *, u32))fn)(self, A(0));
-    case 2: return ((u32 (*)(void *, u32, u32))fn)(self, A(0), A(1));
-    case 3: return ((u32 (*)(void *, u32, u32, u32))fn)(self, A(0), A(1), A(2));
-    case 4: return ((u32 (*)(void *, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3));
-    case 5: return ((u32 (*)(void *, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4));
-    case 6: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5));
-    case 7: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6));
-    case 8: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7));
-    case 9: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8));
-    default: return 0x80004005u; /* E_FAIL: arity beyond the table, reported by the caller */
+    case 1: return ((u32 (*)(void *, u32))fn)(self, a[0]);
+    case 2: return ((u32 (*)(void *, u32, u32))fn)(self, a[0], a[1]);
+    case 3: return ((u32 (*)(void *, u32, u32, u32))fn)(self, a[0], a[1], a[2]);
+    case 4: return ((u32 (*)(void *, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3]);
+    case 5: return ((u32 (*)(void *, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4]);
+    case 6: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case 8: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    case 9: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+    case 10: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+    default: return 0x80004005u; /* E_FAIL: beyond the gathered arguments, reported by the caller */
     }
-#undef A
 }
 
+static void *d3d_host_of(u32 g) {
+    if (!g) return 0;
+    D3DEntry *e = d3d_find(g);
+    if (e) return e->host;
+    static unsigned n;
+    if (n++ < 8) fprintf(stderr, "runtime: D3D object %08x is not one of ours\n", g);
+    return 0;
+}
+
+static u32 forward(XCtx *c, void *fn, void *self, unsigned n, unsigned short mask) {
+    u32 a[16];
+    if (n > 16) n = 16;
+    for (unsigned k = 0; k < n; k++) {
+        u32 v = arg_i(c, 1 + k);
+        if ((mask >> k) & 1) v = (u32)(ULONG_PTR)d3d_host_of(v);
+        a[k] = v;
+    }
+    return fwd_call(fn, self, a, n);
+}
+
+/* The resource interfaces (vertex declarations, textures, buffers, shaders,
+ * surfaces, state blocks, swap chains) all behave the same way: an interface
+ * out is wrapped, an interface in is translated, everything else is forwarded. */
+static u32 g_res_vt[16];
+static unsigned g_res_base[16];
+
+static void query_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    IDirect3DQuery9 *q = o ? (IDirect3DQuery9 *)o->host : 0;
+    unsigned slot = g_vtb_i - g_vt_base_query;
+    if (!q) { fprintf(stderr, "runtime: IDirect3DQuery9 slot %u on no host query\n", slot); ExitProcess(6); }
+
+    if (slot == D3D_SLOT(IDirect3DQuery9Vtbl, GetDevice)) {
+        D3DEntry *p = d3d_any(D3DK_DEV);
+        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = p ? p->guest : 0;
+        c->eax = 0;
+        ret_std(c, 8);
+        return;
+    }
+    if (slot < QUERY_SLOT_COUNT && !query_manual[slot]) {
+        void **vt = *(void ***)q;
+        c->eax = forward(c, vt[slot], q, query_args[slot], query_in[slot]);
+        ret_std(c, 4 * (1 + query_args[slot]));
+        return;
+    }
+    fprintf(stderr, "runtime: IDirect3DQuery9 slot %u (%s) needs marshalling\n", slot,
+            slot < QUERY_SLOT_COUNT ? query_names[slot] : "?");
+    fflush(stderr);
+    ExitProcess(6);
+}
+
+static void res_method(XCtx *c) {
+    unsigned i = 0;
+    for (; i < D3D_RES_COUNT; i++)
+        if (g_vtb_i >= g_res_base[i] && g_vtb_i < g_res_base[i] + d3d_res[i].count) break;
+    if (i >= D3D_RES_COUNT) { fprintf(stderr, "runtime: stub %u is no resource\n", g_vtb_i); ExitProcess(6); }
+    unsigned slot = g_vtb_i - g_res_base[i];
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    if (!o) {
+        fprintf(stderr, "runtime: %s slot %u (%s) on object %08x, which is not ours\n",
+                d3d_res[i].iface, slot, slot < d3d_res[i].count ? d3d_res[i].names[slot] : "?", self);
+        fflush(stderr);
+        ExitProcess(6);
+    }
+    void *h = o->host;
+
+    /* GetDevice is the one slot every one of these interfaces shares, and it
+     * hands the device back through a pointer-to-pointer. */
+    if (slot < d3d_res[i].count && strcmp(d3d_res[i].names[slot], "GetDevice") == 0) {
+        D3DEntry *p = d3d_any(D3DK_DEV);
+        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = p ? p->guest : 0;
+        c->eax = 0;
+        ret_std(c, 8);
+        return;
+    }
+    if (slot < d3d_res[i].count && !d3d_res[i].manual[slot]) {
+        void **vt = *(void ***)h;
+        c->eax = forward(c, vt[slot], h, d3d_res[i].args[slot], d3d_res[i].in[slot]);
+        ret_std(c, 4 * (1 + d3d_res[i].args[slot]));
+        return;
+    }
+    fprintf(stderr, "runtime: %s slot %u (%s) needs marshalling\n", d3d_res[i].iface, slot,
+            slot < d3d_res[i].count ? d3d_res[i].names[slot] : "?");
+    fflush(stderr);
+    ExitProcess(6);
+}
 
 static void d3d9_method(XCtx *c) {
     u32 self = arg_i(c, 0);
@@ -799,7 +885,7 @@ static void d3d9_method(XCtx *c) {
     default:
         if (slot < D3D9_SLOT_COUNT && !d3d9_manual[slot]) {
             void **vt = *(void ***)h;
-            c->eax = fwd_call(vt[slot], h, c, d3d9_args[slot]);
+            c->eax = forward(c, vt[slot], h, d3d9_args[slot], d3d9_in[slot]);
             ret_std(c, 4 * (1 + d3d9_args[slot]));
             break;
         }
@@ -809,6 +895,16 @@ static void d3d9_method(XCtx *c) {
         ExitProcess(6);
     }
 }
+
+/* Which resource interface a slot created; the order matches the generated
+ * table in work/gen/d3d9_slots.h. */
+enum { IF_VDECL, IF_TEX, IF_CUBE, IF_VOLTEX, IF_VOL, IF_SURF, IF_VB, IF_IB, IF_VS, IF_PS, IF_SB, IF_SWAP };
+#define D3DK_RES0 4u
+#define D3DK_RES(k) (D3DK_RES0 + (k))
+
+/* An interface handed back by the host becomes a guest object with that
+ * interface's vtable; the host pointer stays in the object table. */
+#define WRAP_OUT(pp, obj, k) do { if (pp) *(u32 *)(xrc_mem + (pp)) = (obj) ? d3d_wrap(D3DK_RES(k), (obj), g_res_vt[k]) : 0; } while (0)
 
 static void dev_method(XCtx *c) {
     u32 self = arg_i(c, 0);
@@ -924,10 +1020,149 @@ static void dev_method(XCtx *c) {
     }
     case D3D_SLOT(IDirect3DDevice9ExVtbl, CheckDeviceState):
         c->eax = (u32)d->lpVtbl->CheckDeviceState(d, d3d_hwnd(DARG(0))); ret_std(c, 8); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateVertexDeclaration): {
+        IDirect3DVertexDeclaration9 *p = 0;
+        const D3DVERTEXELEMENT9 *el = DARG(0) ? (const D3DVERTEXELEMENT9 *)(xrc_mem + DARG(0)) : 0;
+        HRESULT r = d->lpVtbl->CreateVertexDeclaration(d, el, DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_VDECL);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateTexture): {
+        IDirect3DTexture9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateTexture(d, (UINT)DARG(0), (UINT)DARG(1), (UINT)DARG(2), (DWORD)DARG(3),
+                                             (D3DFORMAT)DARG(4), (D3DPOOL)DARG(5), DARG(6) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(6), p, IF_TEX);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateCubeTexture): {
+        IDirect3DCubeTexture9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateCubeTexture(d, (UINT)DARG(0), (UINT)DARG(1), (DWORD)DARG(2),
+                                                 (D3DFORMAT)DARG(3), (D3DPOOL)DARG(4), DARG(5) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(5), p, IF_CUBE);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateVertexBuffer): {
+        IDirect3DVertexBuffer9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateVertexBuffer(d, (UINT)DARG(0), (DWORD)DARG(1), (DWORD)DARG(2),
+                                                  (D3DPOOL)DARG(3), DARG(4) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(4), p, IF_VB);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateIndexBuffer): {
+        IDirect3DIndexBuffer9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateIndexBuffer(d, (UINT)DARG(0), (DWORD)DARG(1), (D3DFORMAT)DARG(2),
+                                                 (D3DPOOL)DARG(3), DARG(4) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(4), p, IF_IB);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateVertexShader): {
+        IDirect3DVertexShader9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateVertexShader(d, DARG(0) ? (const DWORD *)(xrc_mem + DARG(0)) : 0, DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_VS);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreatePixelShader): {
+        IDirect3DPixelShader9 *p = 0;
+        HRESULT r = d->lpVtbl->CreatePixelShader(d, DARG(0) ? (const DWORD *)(xrc_mem + DARG(0)) : 0, DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_PS);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateStateBlock): {
+        IDirect3DStateBlock9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateStateBlock(d, (D3DSTATEBLOCKTYPE)DARG(0), DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_SB);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateDepthStencilSurface): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateDepthStencilSurface(d, (UINT)DARG(0), (UINT)DARG(1), (D3DFORMAT)DARG(2),
+                                                         (D3DMULTISAMPLE_TYPE)DARG(3), (DWORD)DARG(4),
+                                                         (BOOL)DARG(5), DARG(6) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(6), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateRenderTarget): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateRenderTarget(d, (UINT)DARG(0), (UINT)DARG(1), (D3DFORMAT)DARG(2),
+                                                  (D3DMULTISAMPLE_TYPE)DARG(3), (DWORD)DARG(4), (BOOL)DARG(5),
+                                                  DARG(6) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(6), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, CreateOffscreenPlainSurface): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->CreateOffscreenPlainSurface(d, (UINT)DARG(0), (UINT)DARG(1), (D3DFORMAT)DARG(2),
+                                                           (D3DPOOL)DARG(3), DARG(4) ? &p : 0, 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(4), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetSwapChain): {
+        IDirect3DSwapChain9 *p = 0;
+        HRESULT r = d->lpVtbl->GetSwapChain(d, (UINT)DARG(0), DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_SWAP);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetBackBuffer): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->GetBackBuffer(d, (UINT)DARG(0), (UINT)DARG(1), (D3DBACKBUFFER_TYPE)DARG(2),
+                                             DARG(3) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(3), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetRenderTarget): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->GetRenderTarget(d, (DWORD)DARG(0), DARG(1) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(1), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetDepthStencilSurface): {
+        IDirect3DSurface9 *p = 0;
+        HRESULT r = d->lpVtbl->GetDepthStencilSurface(d, DARG(0) ? &p : 0);
+        if (SUCCEEDED(r)) WRAP_OUT(DARG(0), p, IF_SURF);
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, GetTexture): {
+        IDirect3DBaseTexture9 *p = 0;
+        HRESULT r = d->lpVtbl->GetTexture(d, (DWORD)DARG(0), DARG(1) ? &p : 0);
+        if (SUCCEEDED(r) && DARG(1)) *(u32 *)(xrc_mem + DARG(1)) = p ? (u32)d3d_wrap(D3DK_RES(IF_TEX), p, g_res_vt[IF_TEX]) : 0;
+        c->eax = (u32)r;
+        ret_std(c, 4 * (1 + dev_args[slot]));
+        break;
+    }
     default:
         if (slot < DEV_SLOT_COUNT && !dev_manual[slot]) {
             void **vt = *(void ***)d;
-            c->eax = fwd_call(vt[slot], d, c, dev_args[slot]);
+            c->eax = forward(c, vt[slot], d, dev_args[slot], dev_in[slot]);
             ret_std(c, 4 * (1 + dev_args[slot]));
             break;
         }
@@ -935,44 +1170,6 @@ static void dev_method(XCtx *c) {
                 slot < DEV_SLOT_COUNT ? dev_names[slot] : "?");
         fflush(stderr);
         ExitProcess(6);
-    }
-}
-
-static void query_method(XCtx *c) {
-    u32 self = arg_i(c, 0);
-    D3DEntry *o = d3d_find(self);
-    if (!o) o = d3d_any(D3DK_QUERY);
-    IDirect3DQuery9 *q = o ? (IDirect3DQuery9 *)o->host : 0;
-    unsigned slot = g_vtb_i - g_vt_base_query;
-    if (!q) { fprintf(stderr, "runtime: IDirect3DQuery9 slot %u on no host query\n", slot); ExitProcess(6); }
-
-    switch (slot) {
-    case D3D_SLOT(IDirect3DQuery9Vtbl, QueryInterface): {
-        const GUID *riid = (const GUID *)(xrc_mem + DARG(0));
-        u32 ppv = DARG(1);
-        if (riid && ppv && guid_eq(riid, &k_iid_query)) {
-            *(u32 *)(xrc_mem + ppv) = o->guest;
-            o->refs++;
-            c->eax = 0;
-        } else c->eax = 0x80004002u;
-        ret_std(c, 12);
-        break;
-    }
-    case D3D_SLOT(IDirect3DQuery9Vtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
-    case D3D_SLOT(IDirect3DQuery9Vtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
-    case D3D_SLOT(IDirect3DQuery9Vtbl, GetDevice): {
-        D3DEntry *p = d3d_any(D3DK_DEV);
-        if (DARG(0)) *(u32 *)(xrc_mem + DARG(0)) = p ? p->guest : 0;
-        c->eax = 0;
-        ret_std(c, 8);
-        break;
-    }
-    default: {
-        void **vt = *(void ***)q;
-        c->eax = fwd_call(vt[slot], q, c, 4); /* GetType/GetDataSize/Issue/GetData: 0..3 args */
-        ret_std(c, 4 * (1 + (slot == D3D_SLOT(IDirect3DQuery9Vtbl, GetData) ? 3u : slot == D3D_SLOT(IDirect3DQuery9Vtbl, Issue) ? 1u : 0u)));
-        break;
-    }
     }
 }
 
@@ -1038,6 +1235,22 @@ static u32 g_wndproc;
 static void imp_RegisterClassExA(XCtx *c) { u32 p = arg_i(c, 0); if (p) g_wndproc = *(u32 *)(xrc_mem + p + 8); c->eax = 1; ret_std(c, 4); }
 /* MONITORINFO is four dwords and two RECTs: byte-identical on both sides, so
  * the host fills it and the guest buffer takes the copy the caller sized. */
+/* D3DX's shader compiler lives in d3dx9_43.dll, which the host may or may not
+ * have; log what the game asks of it before deciding how far to take this. */
+static void imp_D3DXCompileShader(XCtx *c) {
+    /* D3DXCompileShader(pSrcData, SrcDataLen, pDefines, pInclude, pFunctionName,
+     *                   pProfile, Flags, ppShader, ppErrorMsgs, ppConstantTable)
+     * WINAPI: ten arguments, popped by the callee. */
+    const char *src = arg_i(c, 0) ? (const char *)(xrc_mem + arg_i(c, 0)) : "";
+    const char *fn = arg_i(c, 4) ? (const char *)(xrc_mem + arg_i(c, 4)) : "(none)";
+    const char *prof = arg_i(c, 5) ? (const char *)(xrc_mem + arg_i(c, 5)) : "(none)";
+    fprintf(stderr, "runtime: D3DXCompileShader len %u, fn %s, profile %s, flags %08x\n",
+            arg_i(c, 1), fn, prof, arg_i(c, 6));
+    size_t n = strlen(src);
+    if (n) fprintf(stderr, "runtime:   source: %.200s\n", src);
+    c->eax = 0x88760b59u; /* D3DXERR_INVALIDDATA */
+    ret_std(c, 40);
+}
 static void imp_GetMonitorInfoA(XCtx *c) {
     u32 g = arg_i(c, 0), p = arg_i(c, 1);
     MONITORINFO mi;
@@ -2145,6 +2358,7 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!Sleep", imp_Sleep},
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
     {"d3d9.dll!Direct3DCreate9Ex", imp_Direct3DCreate9Ex},
+    {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
     {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
     {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
     {"d3d9.dll!D3DPERF_SetMarker", imp_D3DPERF_SetMarker},

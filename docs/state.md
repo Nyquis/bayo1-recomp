@@ -70,10 +70,20 @@ does not actually differ. Which ones differ is measured in
 [d3d-boundary.md](d3d-boundary.md); only `HWND`-carrying structs and
 interface-valued parameters need their own code.
 
-The current stop is the resource layer: the device asks for
-`CreateVertexDeclaration`, then the textures, vertex and index buffers, shaders
-and state blocks. Each returns a host interface that has to be wrapped as a
-guest object, and each accepts one back.
+The resource layer is in: vertex declarations, textures, cube textures, vertex
+and index buffers, vertex and pixel shaders, state blocks, render targets,
+depth-stencil surfaces and swap chains all wrap as guest objects, and the
+methods that take or return them are translated in both directions. The
+generated table decides which of those a slot does, from the header's own
+parameter types.
+
+The current stop is `D3DXCompileShader` from `d3dx9_43.dll`: the game compiles a
+2,456-byte `vs_3_0` shader with entry `VS` at startup. A 64-bit `d3dx9_43.dll`
+is present in `System32`, so this is a forwarding job like the rest - the source,
+entry point and profile are guest strings that can be passed straight through,
+`pDefines` needs a host-side array, and the returned `ID3DXBuffer` interfaces
+have to be wrapped. Until then the call fails and the game continues without
+that shader.
 
 ## Tools that now exist
 
