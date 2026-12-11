@@ -973,6 +973,7 @@ static void imp_ReadFile(XCtx *c) {
     if (!c->eax) g_last_error = (u32)GetLastError();
     if (pgot) *(u32 *)(xrc_mem + pgot) = got;
     g_read_bytes += got;
+    static unsigned rb; if (dbg() && rb++ < 10) fprintf(stderr, "runtime: ReadFile buf %08x len %u got %u\n", buf, n, got);
     ret_std(c, 20);
 }
 
