@@ -1136,6 +1136,14 @@ void xrc_dispatch(XCtx *c, u32 t) {
         if (i < vtb_n && vtb_fn[i]) { vtb_fn[i](c); return; }
     }
 
+    if (t == 0x0049e870u) {
+        fprintf(stderr, "runtime: WinMain enter (esp %08x)\n", c->esp);
+        XFn wf = translation_of(t);
+        if (wf) wf(c);
+        fprintf(stderr, "runtime: WinMain returned, eax %08x\n", c->eax);
+        return;
+    }
+
     for (unsigned i = 0; i < sizeof manual_fns / sizeof manual_fns[0]; i++) {
         if (manual_fns[i].addr == t) {
             static u32 once;

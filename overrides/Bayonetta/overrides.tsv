@@ -1,2 +1,3 @@
 # address	kind	name / why
 00413750	manual	logging setup (std::ostream): supplied by the runtime
+0049e870	wrapped	WinMain: the runtime traces entry and exit
