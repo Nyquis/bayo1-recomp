@@ -241,7 +241,10 @@ static u32 guest_of(void *fn) {
     return 0;
 }
 
+static unsigned g_enters;
+
 void __cyg_profile_func_enter(void *fn, void *caller) {
+    g_enters++;
     (void)caller;
     u32 g = guest_of(fn);
     if ((g >= 0x00430000u && g < 0x004c0000u) || (g >= 0x004d0000u && g < 0x00500000u)) {   /* game-level code only */
@@ -279,7 +282,13 @@ static void ensure_window(void) {
     RegisterClassW(&wc);
     g_hwnd = CreateWindowExW(0, L"BayonettaRecomp", L"Bayonetta", WS_OVERLAPPEDWINDOW,
                              0, 0, 1280, 720, 0, 0, wc.hInstance, 0);
-    if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
+    if (g_hwnd) {
+        ShowWindow(g_hwnd, SW_SHOW);
+        /* A window that is never activated never starts a game's frame work. */
+        PostMessageW(g_hwnd, WM_ACTIVATE, 1 /* WA_ACTIVE */, 0);
+        PostMessageW(g_hwnd, WM_SETFOCUS, 0, 0);
+        PostMessageW(g_hwnd, WM_PAINT, 0, 0);
+    }
 }
 /* ---- USER32: enough window surface for the game to set up its renderer ----
  * A fake HWND/HDC for now. DXVK will need a real window, which is the next
@@ -427,8 +436,9 @@ static void imp_CoTaskMemFree(XCtx *c) { ret_std(c, 4); }
 static void imp_SetWindowPos(XCtx *c) { c->eax = 1; ret_std(c, 28); }
 static void imp_ShowWindow(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_UpdateWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_CreateWindowExA(XCtx *c) { ensure_window(); fprintf(stderr, "runtime: CreateWindowExA -> host %p, guest %08x\n", (void *)g_hwnd, g_hwnd ? g_guest_hwnd : 0); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
-static void imp_RegisterClassExA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_CreateWindowExA(XCtx *c) { fprintf(stderr, "runtime: instrumented entries so far: %u\n", g_enters); ensure_window(); fprintf(stderr, "runtime: CreateWindowExA -> host %p, guest %08x\n", (void *)g_hwnd, g_hwnd ? g_guest_hwnd : 0); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
+static u32 g_wndproc;
+static void imp_RegisterClassExA(XCtx *c) { u32 p = arg_i(c, 0); if (p) g_wndproc = *(u32 *)(xrc_mem + p + 8); c->eax = 1; ret_std(c, 4); }
 static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }
 static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
@@ -453,7 +463,27 @@ static void imp_PeekMessageA(XCtx *c) {
     ret_std(c, 20);
 }
 static void imp_TranslateMessage(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_DispatchMessageA(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+/* Hand the message to the game's own window procedure: four cdecl arguments
+ * and a return address of 0, then restore the caller's stack. */
+static void imp_DispatchMessageA(XCtx *c) {
+    if (!g_wndproc) { c->eax = 0; ret_std(c, 4); return; }
+    u32 mp = arg_i(c, 0);
+    u32 hwnd = *(u32 *)(xrc_mem + mp);
+    u32 msg = *(u32 *)(xrc_mem + mp + 4);
+    u32 wp = *(u32 *)(xrc_mem + mp + 8);
+    u32 lp = *(u32 *)(xrc_mem + mp + 12);
+    u32 saved = c->esp;
+    c->esp = saved;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = lp;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = wp;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = msg;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = hwnd;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = 0;
+    xrc_dispatch(c, g_wndproc);
+    c->esp = saved;
+    c->eax = 0;
+    ret_std(c, 4);
+}
 static void imp_PostQuitMessage(XCtx *c) { ret_std(c, 4); }
 static void imp_LoadCursorA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_SetCursor(XCtx *c) { c->eax = 0; ret_std(c, 4); }
