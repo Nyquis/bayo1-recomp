@@ -3494,7 +3494,31 @@ void xrc_dispatch(XCtx *c, u32 t) {
 
     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
         unsigned i = (t - IMP_BASE) / IMP_STRIDE;
-        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++; if (!imp_seen[i]) { imp_seen[i] = 1; imp_first[imp_nfirst++] = i; } return; }
+        if (i < imp_count && imp_fn[i]) {
+            /* XRC_STACKGUARD=1: an import that writes past the arguments the
+             * guest pushed corrupts its caller's frame, and the damage only
+             * shows up later as a return to nonsense. Snapshot the words above
+             * the return address and name the handler that changes them. */
+            static int guard = -1;
+            if (guard < 0) guard = getenv("XRC_STACKGUARD") ? 1 : 0;
+            u32 sp = c->esp, snap[10];
+            if (guard) for (int k = 0; k < 10; k++) snap[k] = *(u32 *)(xrc_mem + sp + 4 + 4 * k);
+            imp_fn[i](c);
+            if (guard) {
+                for (int k = 0; k < 10; k++) {
+                    u32 now = *(u32 *)(xrc_mem + sp + 4 + 4 * k);
+                    if (now != snap[k]) {
+                        fprintf(stderr, "runtime: %s overwrote caller frame: word %d at %08x %08x -> %08x (ret %08x)\n",
+                                imp_name[i], k, sp + 4 + 4 * k, snap[k], now, *(u32 *)(xrc_mem + sp));
+                        fflush(stderr);
+                        fatal_exit(8);
+                    }
+                }
+            }
+            imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++;
+            if (!imp_seen[i]) { imp_seen[i] = 1; imp_first[imp_nfirst++] = i; }
+            return;
+        }
         if (i < imp_count) {
             fprintf(stderr, "runtime: import not implemented: %s (eip %08x)\n", imp_name[i], c->eip);
         } else {
