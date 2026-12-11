@@ -1673,6 +1673,38 @@ static void ct_method(XCtx *c) {
     }
 }
 
+/* ---- DirectInput 8 ----
+ * Input is not needed for a frame, but the game stops dead if the interface
+ * cannot be created. The object exists and answers "no devices"; the call sites
+ * are arity-correct so the guest stack stays balanced, which is the part that
+ * matters while input stays unimplemented. */
+static u32 g_vt_di8;
+static unsigned g_vt_base_di8;
+static const unsigned char di8_args[11] = {2,0,0,3,4,1,2,2,3,5,5};
+
+static void di8_method(XCtx *c) {
+    unsigned slot = g_vtb_i - g_vt_base_di8;
+    u32 self = arg_i(c, 0);
+    switch (slot) {
+    case 0: { u32 ppv = arg_i(c, 2); if (ppv) *(u32 *)(xrc_mem + ppv) = self; c->eax = 0; ret_std(c, 12); return; }
+    case 1: c->eax = 1; ret_std(c, 4); return;
+    case 2: c->eax = 0; ret_std(c, 4); return;
+    default:
+        if (slot < sizeof di8_args) { c->eax = 0x80004005u; ret_std(c, 4 * (1 + di8_args[slot])); return; }
+        fprintf(stderr, "runtime: IDirectInput8 slot %u out of range\n", slot);
+        fatal_exit(6);
+    }
+}
+
+static void imp_DirectInput8Create(XCtx *c) {
+    u32 ppv = arg_i(c, 3);
+    u32 g = (u32)((u8 *)galloc(8) - xrc_mem);
+    memset(xrc_mem + g, 0, 8);
+    *(u32 *)(xrc_mem + g) = g_vt_di8;
+    if (ppv) *(u32 *)(xrc_mem + ppv) = g;
+    c->eax = 0;
+    ret_std(c, 20);
+}
 static void build_d3d_vtables(void) {
     g_vt_base_d3d9 = vtb_n;
     g_vt_d3d9 = (u32)((u8 *)galloc(D3D9_SLOT_COUNT * 4) - xrc_mem);
@@ -1689,6 +1721,9 @@ static void build_d3d_vtables(void) {
     for (unsigned i = 0; i < QUERY_SLOT_COUNT; i++)
         *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
 
+    g_vt_base_di8 = vtb_n;
+    g_vt_di8 = (u32)((u8 *)galloc(11 * 4) - xrc_mem);
+    for (int i = 0; i < 11; i++) *(u32 *)(xrc_mem + g_vt_di8 + i * 4) = vtb_add(di8_method);
     g_vt_base_ct = vtb_n;
     g_vt_ct = (u32)((u8 *)galloc(64 * 4) - xrc_mem);
     for (int i = 0; i < 64; i++) *(u32 *)(xrc_mem + g_vt_ct + i * 4) = vtb_add(ct_method);    g_vt_base_buffer = vtb_n;
@@ -3109,6 +3144,7 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!Sleep", imp_Sleep},
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
     {"d3d9.dll!Direct3DCreate9Ex", imp_Direct3DCreate9Ex},
+    {"DINPUT8.dll!DirectInput8Create", imp_DirectInput8Create},
     {"d3dx9_43.dll!D3DXCreateTexture", imp_D3DXCreateTexture},
     {"d3dx9_43.dll!D3DXCreateCubeTexture", imp_D3DXCreateCubeTexture},
     {"d3dx9_43.dll!D3DXCreateTextureFromFileInMemoryEx", imp_D3DXCreateTextureFromFileInMemoryEx},
