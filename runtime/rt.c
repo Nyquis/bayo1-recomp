@@ -176,6 +176,45 @@ static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
 static u32 g_co_init;
 
 /* ---- d3d9: D3DPERF markers are no-ops; the device itself is next ---- */
+/* ---- vtable stubs ----
+ * A guest address range whose entries dispatch to stubs that return `this`
+ * (or 0) and pop the arguments of a thiscall, so a synthesised vtable keeps
+ * the guest stack balanced. */
+#define VTB_BASE 0xfe000000u
+#define VTB_STRIDE 16u
+#define VTB_MAX 64u
+
+static void (*vtb_fn[VTB_MAX])(XCtx *);
+static unsigned vtb_n;
+
+static u32 vtb_add(void (*fn)(XCtx *)) {
+    u32 i = vtb_n++;
+    vtb_fn[i] = fn;
+    return VTB_BASE + i * VTB_STRIDE;
+}
+
+static void vtb_this0(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
+static void vtb_this1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
+static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
+static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
+static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+
+static u32 g_vt_streambuf, g_vt_ios;
+
+static void build_vtables(void) {
+    void (*kinds[15])(XCtx *) = {
+        vtb_this0, vtb_this0, vtb_this0, vtb_this1, vtb_this1, vtb_this0,
+        vtb_this0, vtb_this0, vtb_this2, vtb_this2, vtb_this3, vtb_this2,
+        vtb_this2, vtb_this0, vtb_this1
+    };
+    u32 sb = (u32)((u8 *)galloc(15 * 4) - xrc_mem);
+    for (int i = 0; i < 15; i++) *(u32 *)(xrc_mem + sb + i * 4) = vtb_add(kinds[i]);
+    g_vt_streambuf = sb;
+
+    u32 ios = (u32)((u8 *)galloc(15 * 4) - xrc_mem);
+    for (int i = 0; i < 15; i++) *(u32 *)(xrc_mem + ios + i * 4) = *(u32 *)(xrc_mem + sb + i * 4);
+    g_vt_ios = ios;
+}
 /* ---- MSVCP100: the iostream layer the game logs through ----
  * These are MSVC 2010 member functions: `this` in ecx, callee pops the
  * arguments. The object layouts are the game's own; these only have to leave
@@ -183,10 +222,10 @@ static u32 g_co_init;
  * process down. Every unhandled name is reported once. */
 static void zero_guest(u32 obj, u32 n) { memset(xrc_mem + obj, 0, n); }
 
-static void imp_ios_ctor(XCtx *c) { zero_guest(c->ecx, 0x60); c->eax = c->ecx; ret_std(c, 0); }
+static void imp_ios_ctor(XCtx *c) { zero_guest(c->ecx, 0x60); *(u32 *)(xrc_mem + c->ecx) = g_vt_ios; c->eax = c->ecx; ret_std(c, 0); }
 static void imp_ios_dtor(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
-static void imp_streambuf_ctor(XCtx *c) { zero_guest(c->ecx, 0x40); c->eax = c->ecx; ret_std(c, 0); }
-static void imp_iostream_ctor(XCtx *c) { zero_guest(c->ecx, 0x80); c->eax = c->ecx; ret_std(c, 4); }
+static void imp_streambuf_ctor(XCtx *c) { zero_guest(c->ecx, 0x40); *(u32 *)(xrc_mem + c->ecx) = g_vt_streambuf; c->eax = c->ecx; ret_std(c, 0); }
+static void imp_iostream_ctor(XCtx *c) { zero_guest(c->ecx, 0x80); *(u32 *)(xrc_mem + c->ecx) = g_vt_ios; c->eax = c->ecx; ret_std(c, 4); }
 static void imp_ostream_shl_1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void imp_ostream_shl_2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void imp_ostream_shl_manip(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
@@ -1039,6 +1078,11 @@ void xrc_dispatch(XCtx *c, u32 t) {
         if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) { unsigned i = (t - IMP_BASE) / IMP_STRIDE; fprintf(stderr, "  [%u] import %s <- eip %08x\n", trace_n, i < imp_count ? imp_name[i] : "?", c->eip); } else fprintf(stderr, "  [%u] call %08x from %08x (esp %08x)\n", trace_n, t, *(u32 *)(xrc_mem + c->esp), c->esp);
         trace_n++;
     }
+    if (t >= VTB_BASE && t < VTB_BASE + VTB_MAX * VTB_STRIDE) {
+        unsigned i = (t - VTB_BASE) / VTB_STRIDE;
+        if (i < vtb_n && vtb_fn[i]) { vtb_fn[i](c); return; }
+    }
+
     XFn f = translation_of(t);
     if (f) { f(c); return; }
 
@@ -1207,6 +1251,7 @@ int main(int argc, char **argv) {
 ", mem); fflush(stderr);
     u32 entry = load(argv[1]);
     setup_teb();
+    build_vtables();
     fprintf(stderr, "runtime: %u imports bound, entry %08x\n", imp_count, entry);
 
     /* Guest copies of the command line and environment. */
