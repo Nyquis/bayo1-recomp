@@ -267,6 +267,7 @@ static void imp_CreateSemaphoreA(XCtx *c) {
 }
 static void imp_ReleaseSemaphore(XCtx *c) {
     HANDLE h = kobj_find(arg_i(c, 0));
+    if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: ReleaseSem(%08x, %u) host %p\n", arg_i(c, 0), arg_i(c, 1), (void *)h); }
     if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1;
     ret_std(c, 12);
 }
@@ -358,6 +359,11 @@ static void imp_WaitForSingleObject(XCtx *c) {
     /* A null or unknown handle is not a finished wait: real Windows reports
      * WAIT_FAILED, and pretending success here lets the caller run on with a
      * job it believes has completed. */
+    if (getenv("XRC_WATCH") && ms == 0xffffffffu) {
+        static unsigned n;
+        if (n++ < 64) fprintf(stderr, "runtime: WFS(%08x, INF) -> %s%s\n", gh,
+                              t ? "thread start " : "handle ", h ? "found" : "UNKNOWN");
+    }
     c->eax = h ? (u32)WaitForSingleObject(h, ms) : 0xffffffffu;
     ret_std(c, 8);
 }
