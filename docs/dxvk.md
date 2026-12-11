@@ -46,6 +46,11 @@ explained.
 | 3.2.1 | `IDirect3D9Ex` and the device are created; faults inside the swap-chain setup, before the presenter exists |
 | 2.7.1 | same fault, same stage |
 | 1.10.3 | **reaches further**: the presenter and a real Vulkan swap chain are created (1264x681, `VK_FORMAT_R8G8B8A8_UNORM`, 2 images), then faults |
+| dxvk-async 2.0 (Sporif) | same as 1.10.3 — presenter created, faults immediately after (`d3d9.dll+0x1b97c`) |
+
+`dxvk-async` is DXVK plus the async pipeline patch, same zlib licence, same
+behaviour here: the patch changes shader compilation, not swap-chain setup, so
+it was never likely to move this fault.
 
 3.2.1 is the one to target long term — it is current, its D3D9 backend has had
 four years of work since 1.10.3, and its fixes include buffer-upload handling
@@ -105,7 +110,45 @@ established.
    apartment. It, `CoInitialize`, `OleInitialize` and `CoUninitialize` now call
    the real thing on the guest thread's own host thread.
 
+## What the source says the fault is doing
+
+Read from DXVK 2.0 (`src/d3d9/d3d9_swapchain.cpp`), the constructor of
+`D3D9SwapChainEx` runs:
+
+```
+CreatePresenter();                            // logs "Actual swap chain properties"
+CreateBackBuffers(m_presentParams.BackBufferCount);
+CreateBlitter();
+CreateHud();
+InitRamp();
+```
+
+The log line we stop after is `CreatePresenter()`'s. The fault is therefore in
+`CreateBackBuffers()` (line ~877), which ends its image setup with
+
+```cpp
+m_backBuffers[i] = new D3D9Surface(m_parent, &desc, this, nullptr);
+...
+auto swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+```
+
+Both the surface allocation and `GetCommonTexture()` can come back null, and the
+second dereference is unguarded. Every input to `desc` is identical to the
+control's (1264x681, A8R8G8B8, multisample 0, DEFAULT/RENDERTARGET), so the null
+is a state difference in the device, not in the request.
+
+Note this also explains the earlier black-box confusion: the same code path
+returns `D3DERR_INVALIDCALL` when the request is invalid (the
+`AutoDepthStencilFormat` case) and dereferences null when something upstream is
+missing — one path, two visible outcomes.
+
 ## Next
+
+Reading the source has moved this from "somewhere in swap-chain setup" to one
+function and one unguarded dereference: `GetCommonTexture()` in
+`CreateBackBuffers`. The next step is a DXVK build with symbols (or a debugger
+breakpoint at that line) to see which of the two returns null, then what left it
+null. That is a build, not a guess.
 
 Black-box bisection has run out. The next step is DXVK's own source at
 `d3d9.dll+0xddd0`, in the swap-chain creation that follows the first presenter —
