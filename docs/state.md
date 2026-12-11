@@ -5,82 +5,112 @@ transcript. Update this file at the end of every working session.
 
 ## Status
 
-Phase 1 (boot). The translated game runs from its entry point through CRT
-initialisation and into its own C++ code, then stops on an unconstructed
-static object.
+Phase 1 (boot) is done: the game opens its own window, shows it, starts and
+joins its twelve-worker thread pool, mounts `data/data00_jp.cpk` and runs its
+own CDK job queue. It does not reach `Direct3DCreate9Ex` yet.
 
 ```
-runtime: 453 imports bound, entry 00d78239
-runtime: a call to 00000000: no function there (return 00c6eafa)
-  object 05a57944 vtable 00000000: 00000000 ...
+runtime: CreateWindowExA -> host 00000000960C60, guest 00010001
+runtime: thread 0004000c started at 00c63300 ...
+runtime: cwd -> "...\Bayonetta\data\" (ok)
+runtime: FindFirstFileA "...\data\*" -> .
+runtime: CreateFileA "...\data\data00_jp.cpk" -> ok
 ```
 
 ## What works
 
-- Translation: 41,466 functions, 99.92% (35 need overrides).
-- Build: pages compile in ~56 s on 8 jobs; xrc regenerates in ~25 s.
-- Runtime: `runtime/rt.c`, 118 of 453 imports.
-  - guest memory at `0x7FFF0000`, PE sections mapped, all IAT slots bound and
-    named, guest TEB (`fs:`) with SEH head, stack bounds and TLS array.
-  - dispatcher over `xrc_fns`, import lookup by `dll!name`, `_initterm` with
-    guest callbacks, a bump allocator, guest TLS, printf family, secure CRT.
-- Failure reporting: an unimplemented import prints its name; an undefined
-  call prints the return address and, if `esi` points at one, the object and
-  its vtable.
+- Translation: 41,724 functions, 99.92% (35 need overrides).
+- Build: pages compile in ~60 s on 8 jobs; xrc regenerates in ~25 s.
+- Runtime: `runtime/rt.c`, 453 imports bound.
+  - guest memory at `0x7FFF0000`, PE sections at `ImageBase + RVA`, IAT slots
+    bound and named, guest TEB (`fs:`) with SEH head, TLS array.
+  - per-thread `XCtx` (each guest thread has its own, on its own stack),
+    1 MB guest stack per thread, real host threads, real semaphores, events,
+    thread ids and `OpenThread` joins.
+  - **file layer over the host**: `CreateFileA`, `ReadFile`, `WriteFile`,
+    `SetFilePointer`, `GetFileSize`, `GetFileType`, `FlushFileBuffers`,
+    `DeleteFileA`, `MoveFileA`, `CreateDirectoryA`, `GetFileAttributesA`,
+    `FindFirstFileA`/`FindNextFileA`/`FindClose`, `Set`/`GetCurrentDirectoryA`.
+    Guest paths *are* host paths; nothing is copied or virtualised yet.
+  - `GetModuleFileNameA` reports the real path passed on the command line, so
+    the game resolves its own directory, `data/`, and the save folder itself.
+  - printf family (incl. `vsprintf_s`, `vswprintf_s`), secure CRT, `wcs*`,
+    C++ construction, COM stubs, Steam (deliberately offline), time, window and
+    message pump.
 
 ## The current blocker
 
-The game completes CRT startup, C++ construction, COM, Steam (deliberately
-offline), string setup and reaches its **renderer setup**, wrapped in D3DPERF
-markers — then tears down immediately:
+The CPK mount never finishes. The job queue at `0x00CD8A63` pops the same read
+job forever, and each pass reads 2048 bytes from **offset 0** of
+`data00_jp.cpk`:
 
 ```
-d3d9!D3DPERF_BeginEvent -> 0
-d3d9!D3DPERF_EndEvent   -> 0
-... DeleteCriticalSection / HeapFree / HeapDestroy teardown ...
-exit(0) from 00d7810a
+SetFilePointer dist 0 method 0 -> pos 0
+ReadFile 2048 -> 2048        (from 00cd86a3, caller 00cd644a)
 ```
 
-No `USER32` call and no `Direct3DCreate9Ex` in between. The decision to stop is
-therefore a **state check**, not a failed import: something we never provided
-is read, and the code treats it as "cannot continue".
+Call chain, established from the guest frame pointer at the `ReadFile` call:
 
-Also visible: `GetWindowRect` / `AdjustWindowRect` / `SetWindowPos` run earlier
-against a window that was never created (`CreateWindowExA` is never called).
+```
+00cd8a63  job queue pop/call/complete
+00cd1717  job body
+00cd2c2f  stream state machine (5 states)
+00cd29ff  state 2 - issue chunked read
+00cd28f5  direct vs decoded read
+00cd6411  handle->read  ([handle+0x18])
+00cd862d  seek + ReadFile, returns the byte count
+```
 
-Next: find the function between the D3DPERF pair and the teardown and the
-global it tests. `0x00520F40` is a map-lookup helper (returns `eax+4` or 0);
-`0x004E2930` uses it for a config string with a fallback, so the stop is after
-that.
+`FUN_00cd291d` advances the stream position (`esi[0x15] += bytes`) only in its
+completion branch, which runs when `FUN_00cd6450` says the read is done and
+`FUN_00cd648f` returns the transferred count. The position stays 0 across
+millions of iterations, so the completion branch is not being taken — or the
+stream object is rebuilt every pass. Both are cheap to distinguish: log
+`FUN_00cd6450` / `FUN_00cd648f` results, or the identity of `esi` at
+`0x00CD2C03`.
 
 ## Tools that now exist
 
+- **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,
+  how many are distinct, and how many bytes were read — the cheapest "is it
+  progressing?" answer, since guest code that spins never reaches an import.
+- **First-call order**: the watchdog also prints each import in the order it
+  was first reached. This is the startup story, and it is what showed that the
+  game was bailing out before `Direct3DCreate9Ex`.
+- **Frame walk**: reading `c->ebp` in an import gives the guest's frame chain,
+  so `[ebp+4]`, then `[[ebp]]+4`, … prints the call path without a tracer.
+  Faster than `-finstrument-functions` for a single question.
+- **Import ring**: last 4096 `(name, eax)` pairs, dumped at `exit()`.
 - **Function tracer**: `-finstrument-functions` on the pages, ring resolved to
-  guest addresses, dumped at exit. Filter by address range to keep it readable.
-  `XRC_INLINE=0` when a hook "never fires" — xrc inlines 21,301 functions by
-  default and hides them.
-- **Import ring**: last 4096 `(name, eax)` pairs, dumped at exit. This is what
-  located the D3DPERF/teardown boundary.
-- **Named stops**: any unimplemented import stops the run with its name.
+  guest addresses. `XRC_INLINE=0` when a hook "never fires" — xrc inlines
+  21,301 functions by default and hides them.
 - **Overrides**: `manual` (replaced) and `wrapped` (traced) via
   `overrides/Bayonetta/overrides.tsv`.
-4. `GetProcAddress` / `LoadLibraryA` still return 0 — keep both in mind.
+- `XRC_DEBUG=1` enables the per-call detail (file opens, path probes).
 
 ## Commands
 
 ```shell
 pwsh -NoProfile -File tools/translate.ps1     # xrc -> work/gen, ~25 s
-pwsh -NoProfile -File tools/build-game.ps1    # pages -> work/obj2, ~56 s
+pwsh -NoProfile -File tools/build-game.ps1    # pages -> work/obj2, ~60 s
 # link (mingw clang):
 work/llvm-mingw/llvm-mingw-20261202-ucrt-x86_64/bin/clang.exe \
   -target x86_64-w64-mingw32 -O1 -o work/BayonettaRecomp.exe \
   work/obj2/*.o work/gen/xrc_table.c runtime/rt.c \
-  -I work/xrc/include -I runtime -include work/gen/xrc_protos.h
-work/BayonettaRecomp.exe work/Bayonetta.exe
+  -I work/xrc/include -I runtime -include work/gen/xrc_protos.h -lwinmm
 ```
 
-`build-game.ps1` writes `work/obj2` and takes `-Clang <path>`; the link above
-uses the same objects.
+Run it **from the install directory**, with the install's exe as the argument.
+The game resolves `data/` from its own module path, so the working directory
+must be the install or the CPK is never found:
+
+```shell
+cd "<Steam library>/steamapps/common/Bayonetta"
+<repo>/work/BayonettaRecomp.exe Bayonetta.exe
+```
+
+Nothing is written to the install today; the file layer only reads. Write
+redirection has to exist before saves are exercised.
 
 ## Environment (all under work/, all reproducible)
 
@@ -88,11 +118,3 @@ uses the same objects.
 |---|---|---|
 | XRC | `2a2967a` | `tools/build-xrc.ps1` rebuilds it |
 | Odin | `dev-2026-12` | patched `core:rexcode` |
-| LLVM-MinGW | `20261202` | `x86_64-w64-windows-gnu` |
-| Ghidra | 12.2 | function map in `work/tables`, never committed |
-| clang (MSVC target) | 23.1.4 | only used for the compile-only check |
-
-## Constraints
-
-Steam install read-only. No game data, lifted C or binaries in git. No global
-installs, no PATH changes, nothing outside `work/`.

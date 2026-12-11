@@ -54,9 +54,16 @@ static char imp_name[IMP_MAX][96];
 static void (*imp_fn[IMP_MAX])(XCtx *);
 static struct { u32 idx, ret; } imp_ring[4096];
 static unsigned imp_ring_n;
+/* first-call order per import: the startup story, in order */
+static unsigned char imp_seen[IMP_MAX];
+static u32 imp_first[IMP_MAX];
+static unsigned imp_nfirst;
 static unsigned imp_count;
 
 /* stack argument i of a cdecl/stdcall import (0-based, past the return address) */
+/* XRC_DEBUG=1: per-call detail that is noise in a normal run. XRC_WATCH=1
+ * keeps the periodic progress summary on top of it. */
+static int dbg(void) { static int on = -1; if (on < 0) on = getenv("XRC_DEBUG") ? 1 : 0; return on; }
 static u32 arg_i(XCtx *c, int i) { return *(u32 *)(xrc_mem + c->esp + 4 + 4 * i); }
 static void *arg_p(XCtx *c, int i) { return xrc_mem + arg_i(c, i); }
 static void ret_cdecl(XCtx *c) { c->eip = *(u32 *)(xrc_mem + c->esp); c->esp += 4; }
@@ -86,7 +93,9 @@ static void imp_GetSystemTimeAsFileTime(XCtx *c) {
 }
 
 static void imp_GetCurrentProcessId(XCtx *c) { c->eax = GetCurrentProcessId(); ret_std(c, 0); }
-static void imp_GetCurrentThreadId(XCtx *c) { c->eax = 1; ret_std(c, 0); }
+/* The pool stores the id returned here next to each slot and matches on it when
+ * a worker exits; a constant would make every worker find slot zero. */
+static void imp_GetCurrentThreadId(XCtx *c) { c->eax = (u32)GetCurrentThreadId(); ret_std(c, 0); }
 static void imp_GetTickCount(XCtx *c) { c->eax = GetTickCount(); ret_std(c, 0); }
 
 static void imp_QueryPerformanceCounter(XCtx *c) {
@@ -188,15 +197,35 @@ static void imp_SHGetSpecialFolderPathA(XCtx *c) {
 }
 /* ---- kernel objects: handles that are always signalled ---- */
 /* No enumeration yet: the guest sees an empty directory. */
-static void imp_FindFirstFileA(XCtx *c) { c->eax = 0xffffffffu; ret_std(c, 8); }
-static void imp_FindNextFileA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
-static void imp_FindClose(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_OpenThread(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+/* the guest Find* family is the real one, with the file layer */
+/* OpenThread is defined with the guest threads, below: it needs the table. */
+static void imp_OpenThread(XCtx *c);
 
 static void imp_SetThreadPriorityBoost(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetThreadPriority(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_GetThreadPriority(XCtx *c) { c->eax = 0; ret_std(c, 4); }
-static void imp_CloseHandle(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+
+/* The affinity pair is how the engine pins its worker threads. The guest is
+ * 32-bit, so a mask wider than 32 CPUs is reported clamped to the low half
+ * rather than truncated to zero. */
+static void imp_GetProcessAffinityMask(XCtx *c) {
+    DWORD_PTR proc = 0, sys = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) {
+        if (arg_i(c, 1)) *(u32 *)arg_p(c, 1) = (u32)proc;
+        if (arg_i(c, 2)) *(u32 *)arg_p(c, 2) = (u32)sys;
+        c->eax = 1;
+    } else {
+        if (arg_i(c, 1)) *(u32 *)arg_p(c, 1) = 1;
+        if (arg_i(c, 2)) *(u32 *)arg_p(c, 2) = 1;
+        c->eax = 1;
+    }
+    ret_std(c, 12);
+}
+
+static void imp_SetThreadAffinityMask(XCtx *c);
+
+/* CloseHandle is defined with the file layer, below: it needs both tables. */
+static void imp_CloseHandle(XCtx *c);
 static void imp_GetExitCodeThread(XCtx *c) { u32 p = arg_i(c, 1); if (p) *(u32 *)(xrc_mem + p) = 0; c->eax = 1; ret_std(c, 8); }
 static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 /* ---- guest kernel objects ----
@@ -219,14 +248,11 @@ static HANDLE kobj_find(u32 guest) {
     return 0;
 }
 static void imp_CreateSemaphoreA(XCtx *c) {
-    HANDLE h = CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0);
-    u32 g = kobj_add(h);
-    static unsigned n; if (n++ < 12) fprintf(stderr, "runtime: sem %08x init %u max %u\n", g, arg_i(c, 1), arg_i(c, 2));
-    c->eax = g; ret_std(c, 16);
+    c->eax = kobj_add(CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0));
+    ret_std(c, 16);
 }
 static void imp_ReleaseSemaphore(XCtx *c) {
     HANDLE h = kobj_find(arg_i(c, 0));
-    static unsigned n; if (n++ < 24) fprintf(stderr, "runtime: rel %08x count %u\n", arg_i(c, 0), arg_i(c, 1));
     if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1;
     ret_std(c, 12);
 }
@@ -239,6 +265,7 @@ typedef struct GThread {
     u32 start, arg;
     HANDLE h;
     u32 handle;
+    u32 tid;                                /* the id GetCurrentThreadId reports */
 } GThread;
 
 #define MAX_THREADS 32
@@ -250,7 +277,11 @@ static CRITICAL_SECTION g_cs_lock;      /* every guest critical section */
 
 static DWORD WINAPI host_thread(LPVOID pv) {
     GThread *t = (GThread *)pv;
-    static XCtx ctx;
+    /* One context per guest thread, on that thread's own stack. A static here
+     * would be shared by every worker: they would overwrite each other's
+     * registers, esp and eip, and the first indirect call would use a
+     * pointer some other thread had just put there. */
+    XCtx ctx;
     memset(&ctx, 0, sizeof ctx);
 
     u32 stack = (u32)((u8 *)galloc(0x100000) - xrc_mem);
@@ -270,7 +301,33 @@ static GThread *thread_by_handle(u32 h) {
         if (g_threads[i].handle == h) return &g_threads[i];
     return 0;
 }
-static void imp_WaitForSingleObject(XCtx *c) { u32 gh = arg_i(c, 0), ms = arg_i(c, 1); GThread *t = thread_by_handle(gh); HANDLE h = t ? t->h : kobj_find(gh); if (h) WaitForSingleObject(h, ms); c->eax = 0; ret_std(c, 8); }
+
+/* OpenThread(dwDesiredAccess, bInheritHandle, dwThreadId): the pool joins its
+ * workers by id, so an id has to resolve back to a handle we can wait on. */
+static void imp_OpenThread(XCtx *c) {
+    u32 tid = arg_i(c, 2);
+    for (unsigned i = 0; i < g_thread_count; i++)
+        if (tid && g_threads[i].tid == tid) { c->eax = g_threads[i].handle; ret_std(c, 12); return; }
+    c->eax = 0; ret_std(c, 12);
+}
+
+/* The affinity pair is how the engine pins its worker threads. */
+static void imp_SetThreadAffinityMask(XCtx *c) {
+    HANDLE h = thread_by_handle(arg_i(c, 0));
+    if (h) SetThreadAffinityMask(h, (DWORD_PTR)arg_i(c, 1));
+    c->eax = arg_i(c, 1);
+    ret_std(c, 8);
+}
+static void imp_WaitForSingleObject(XCtx *c) {
+    u32 gh = arg_i(c, 0), ms = arg_i(c, 1);
+    GThread *t = thread_by_handle(gh);
+    HANDLE h = t ? t->h : kobj_find(gh);
+    /* A null or unknown handle is not a finished wait: real Windows reports
+     * WAIT_FAILED, and pretending success here lets the caller run on with a
+     * job it believes has completed. */
+    c->eax = h ? (u32)WaitForSingleObject(h, ms) : 0xffffffffu;
+    ret_std(c, 8);
+}
 static void imp_CreateEventA(XCtx *c) { c->eax = kobj_add(CreateEventA(0, arg_i(c, 1), arg_i(c, 2), 0)); ret_std(c, 16); }
 static void imp_SetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) SetEvent(h); c->eax = 1; ret_std(c, 4); }
 static void imp_ResetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) ResetEvent(h); c->eax = 1; ret_std(c, 4); }
@@ -607,6 +664,19 @@ static void imp_GetSystemMetrics(XCtx *c) {
 static void imp_SetCriticalSectionSpinCount(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 
 static void imp_SetUnhandledExceptionFilter(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+
+/* There is no SEH in this runtime, so an exception cannot be dispatched to a
+ * handler. The one the game actually raises is 0x406D1388, MSVC's thread-naming
+ * signal: no handler is meant to act on it and execution simply continues, so
+ * returning is the faithful result. Anything else is reported and also returns,
+ * rather than aborting a run that might be entirely healthy. */
+static void imp_RaiseException(XCtx *c) {
+    u32 code = arg_i(c, 0);
+    static unsigned n;
+    if (n++ < 8 || code != 0x406D1388u)
+        fprintf(stderr, "runtime: RaiseException(%08x, flags %u, %u args)\n", code, arg_i(c, 1), arg_i(c, 2));
+    ret_std(c, 16);
+}
 static void imp_UnhandledExceptionFilter(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 
 static void imp_InterlockedIncrement(XCtx *c) {
@@ -672,8 +742,13 @@ static void imp_GetTimeZoneInformation(XCtx *c) { memset(arg_p(c, 0), 0, 172); c
 static void imp_EncodePointer(XCtx *c) { c->eax = arg_i(c, 0); ret_std(c, 4); }
 static void imp_DecodePointer(XCtx *c) { c->eax = arg_i(c, 0); ret_std(c, 4); }
 
+/* The guest believes it is Bayonetta.exe, and everything it derives from its
+ * own path (working directory, data folder, save folder) depends on that being
+ * true. Reporting a bare filename sends all of it to the wrong directory. */
+static char g_exe_path[1024];
+
 static void imp_GetModuleFileNameA(XCtx *c) {
-    const char *p = "BayonettaRecomp.exe";
+    const char *p = g_exe_path[0] ? g_exe_path : "Bayonetta.exe";
     u32 n = (u32)strlen(p) + 1, cap = arg_i(c, 2);
     if (cap < n) n = cap;
     if (n) memcpy(arg_p(c, 1), p, n);
@@ -833,19 +908,224 @@ static void imp_GetWindowsDirectoryA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_GetDriveTypeA(XCtx *c) { c->eax = 3; ret_std(c, 4); }
 static void imp_GetVolumeInformationA(XCtx *c) { c->eax = 0; ret_std(c, 32); }
 
-static void imp_SetCurrentDirectoryA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_GetCurrentDirectoryA(XCtx *c) {
-    const char *p = "C:\\";
-    u32 cap = arg_i(c, 0);
-    u32 n = 3;
-    if (n > cap) n = cap;
-    memcpy(arg_p(c, 1), p, n);
-    c->eax = 3;
+/* ---- the file layer ----
+ * The guest's paths are the host's: it believes it is Bayonetta.exe in the
+ * install directory (GetModuleFileNameA says so), so a relative open resolves
+ * exactly as it would for the original. Guest pointers are valid host pointers
+ * into guest memory, so a read lands in the guest buffer directly. */
+typedef struct { u32 guest; HANDLE host; } FileObj;
+static unsigned long long g_read_bytes;
+static FileObj g_files[256];
+static unsigned g_files_n;
+
+static u32 fh_add(HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) { g_last_error = 2; return 0xffffffffu; }
+    EnterCriticalSection(&g_cs_lock);
+    u32 g = 0;
+    if (g_files_n < 256) {
+        g = 0x00050001u + g_files_n;
+        g_files[g_files_n].guest = g;
+        g_files[g_files_n].host = h;
+        g_files_n++;
+    } else {
+        CloseHandle(h);
+        g_last_error = 8;
+    }
+    LeaveCriticalSection(&g_cs_lock);
+    return g ? g : 0xffffffffu;
+}
+
+static HANDLE fh_get(u32 g) {
+    EnterCriticalSection(&g_cs_lock);
+    HANDLE h = 0;
+    for (unsigned i = 0; i < g_files_n; i++)
+        if (g_files[i].guest == g) { h = g_files[i].host; break; }
+    LeaveCriticalSection(&g_cs_lock);
+    return h;
+}
+
+/* Removes the entry and returns its host handle, so a close really closes. */
+static HANDLE fh_take(u32 g) {    EnterCriticalSection(&g_cs_lock);
+    HANDLE h = 0;
+    for (unsigned i = 0; i < g_files_n; i++)
+        if (g_files[i].guest == g) { h = g_files[i].host; memmove(&g_files[i], &g_files[i + 1], (g_files_n - i - 1) * sizeof g_files[0]); g_files_n--; break; }
+    LeaveCriticalSection(&g_cs_lock);
+    return h;
+}
+
+static const char *gp(XCtx *c, int i) { return (const char *)(xrc_mem + arg_i(c, i)); }
+
+static void imp_CreateFileA(XCtx *c) {
+    const char *path = gp(c, 0);
+    HANDLE h = CreateFileA(path, arg_i(c, 1), arg_i(c, 2), 0, arg_i(c, 4), arg_i(c, 5), 0);
+    static unsigned n; if (dbg() && n++ < 24) fprintf(stderr, "runtime: CreateFileA \"%s\" -> %s\n", path, h == INVALID_HANDLE_VALUE ? "fail" : "ok");
+    if (h == INVALID_HANDLE_VALUE) g_last_error = (u32)GetLastError();
+    c->eax = fh_add(h);
+    ret_std(c, 28);
+}
+
+static void imp_ReadFile(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    DWORD got = 0;
+    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pgot = arg_i(c, 4);
+    if (!h) { c->eax = 0; if (pgot) *(u32 *)(xrc_mem + pgot) = 0; g_last_error = 6; ret_std(c, 20); return; }
+    c->eax = ReadFile(h, xrc_mem + buf, n, &got, 0) ? 1 : 0;
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    if (pgot) *(u32 *)(xrc_mem + pgot) = got;
+    g_read_bytes += got;
+    ret_std(c, 20);
+}
+
+static void imp_WriteFile(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    DWORD put = 0;
+    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pput = arg_i(c, 4);
+    if (!h) { c->eax = 0; if (pput) *(u32 *)(xrc_mem + pput) = 0; g_last_error = 6; ret_std(c, 20); return; }
+    c->eax = WriteFile(h, xrc_mem + buf, n, &put, 0) ? 1 : 0;
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    if (pput) *(u32 *)(xrc_mem + pput) = put;
+    ret_std(c, 20);
+}
+
+/* SetFilePointer returns only the low half; the high half comes back through
+ * the caller's pointer, which is also how a 64-bit position is asked for. */
+static void imp_SetFilePointer(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    u32 plo = arg_i(c, 1), phi = arg_i(c, 2);
+    LARGE_INTEGER d, np;
+    d.QuadPart = plo;
+    if (phi) d.HighPart = (LONG)*(u32 *)(xrc_mem + phi);
+    if (!h) { c->eax = 0xffffffffu; g_last_error = 6; ret_std(c, 16); return; }
+    if (!SetFilePointerEx(h, d, &np, arg_i(c, 3))) {
+        g_last_error = (u32)GetLastError();
+        c->eax = 0xffffffffu;
+    } else {
+        if (phi) *(u32 *)(xrc_mem + phi) = (u32)np.HighPart;
+        c->eax = (u32)np.LowPart;
+    }
+    ret_std(c, 16);
+}
+
+static void imp_GetFileSize(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    u32 phi = arg_i(c, 1);
+    DWORD hi = 0, lo;
+    if (!h) { c->eax = 0xffffffffu; g_last_error = 6; ret_std(c, 8); return; }
+    lo = GetFileSize(h, &hi);
+    if (lo == 0xffffffffu && GetLastError()) g_last_error = (u32)GetLastError();
+    if (phi) *(u32 *)(xrc_mem + phi) = hi;
+    c->eax = lo;
     ret_std(c, 8);
 }
-static void imp_CreateDirectoryA(XCtx *c) { c->eax = 0; g_last_error = 5; ret_std(c, 8); }
-static void imp_GetFileAttributesA(XCtx *c) { c->eax = 0xffffffffu; g_last_error = 2; ret_std(c, 4); }
-static void imp_DeleteFileA(XCtx *c) { c->eax = 0; g_last_error = 2; ret_std(c, 4); }
+
+static void imp_GetFileType(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    c->eax = h ? GetFileType(h) : 0;
+    ret_std(c, 4);
+}
+
+static void imp_FlushFileBuffers(XCtx *c) {
+    HANDLE h = fh_get(arg_i(c, 0));
+    c->eax = h ? (u32)FlushFileBuffers(h) : 0;
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    ret_std(c, 4);
+}
+
+static void imp_DeleteFileA(XCtx *c) {
+    const char *path = gp(c, 0);
+    c->eax = (u32)DeleteFileA(path);
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    ret_std(c, 4);
+}
+
+static void imp_MoveFileA(XCtx *c) {
+    c->eax = (u32)MoveFileA(gp(c, 0), gp(c, 1));
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    ret_std(c, 8);
+}
+
+static void imp_SetCurrentDirectoryA(XCtx *c) {
+    c->eax = (u32)SetCurrentDirectoryA(gp(c, 0));
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    static unsigned n; if (dbg() && n++ < 4) fprintf(stderr, "runtime: cwd -> \"%s\" (%s)\n", gp(c, 0), c->eax ? "ok" : "fail");
+    ret_std(c, 4);
+}
+
+static void imp_GetCurrentDirectoryA(XCtx *c) {
+    char buf[1024];
+    DWORD n = GetCurrentDirectoryA(sizeof buf, buf);
+    u32 cap = arg_i(c, 0);
+    if (!n) { c->eax = 0; g_last_error = (u32)GetLastError(); ret_std(c, 8); return; }
+    if (cap > n + 1) cap = n + 1;
+    memcpy(arg_p(c, 1), buf, cap);
+    c->eax = n;
+    ret_std(c, 8);
+}
+
+static void imp_CreateDirectoryA(XCtx *c) {
+    c->eax = (u32)CreateDirectoryA(gp(c, 0), 0);
+    if (!c->eax) g_last_error = (u32)GetLastError();
+    ret_std(c, 8);
+}
+
+static void imp_GetFileAttributesA(XCtx *c) {
+    const char *path = gp(c, 0);
+    DWORD a = GetFileAttributesA(path);
+    static unsigned n; if (dbg() && n++ < 29) fprintf(stderr, "runtime: GetFileAttributesA \"%s\" -> %08x\n", path, a);
+    c->eax = a;
+    if (a == INVALID_FILE_ATTRIBUTES) g_last_error = (u32)GetLastError();
+    ret_std(c, 4);
+}
+
+/* FindFirstFileA hands back a whole WIN32_FIND_DATAA; the guest struct is the
+ * same bytes as the host's (no pointers inside), so one copy does it. */
+typedef struct { u32 guest; HANDLE host; } FindObj;
+static FindObj g_finds[32];
+static unsigned g_finds_n;
+
+static void imp_FindFirstFileA(XCtx *c) {
+    const char *pat = gp(c, 0);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    static unsigned n; if (dbg() && n++ < 29) fprintf(stderr, "runtime: FindFirstFileA \"%s\" -> %s\n", pat, h == INVALID_HANDLE_VALUE ? "fail" : fd.cFileName);
+    if (h == INVALID_HANDLE_VALUE) { g_last_error = (u32)GetLastError(); c->eax = 0xffffffffu; ret_std(c, 8); return; }
+    memcpy(arg_p(c, 1), &fd, sizeof fd);
+    u32 g = 0;
+    if (g_finds_n < 32) { g = 0x00060001u + g_finds_n; g_finds[g_finds_n].guest = g; g_finds[g_finds_n].host = h; g_finds_n++; }
+    c->eax = g;
+    ret_std(c, 8);
+}
+
+static void imp_FindNextFileA(XCtx *c) {
+    u32 g = arg_i(c, 0);
+    HANDLE h = 0;
+    for (unsigned i = 0; i < g_finds_n; i++) if (g_finds[i].guest == g) h = g_finds[i].host;
+    WIN32_FIND_DATAA fd;
+    if (!h) { g_last_error = 6; c->eax = 0; ret_std(c, 8); return; }
+    c->eax = (u32)FindNextFileA(h, &fd);
+    if (c->eax) memcpy(arg_p(c, 1), &fd, sizeof fd);
+    else g_last_error = (u32)GetLastError();
+    ret_std(c, 8);
+}
+
+static void imp_FindClose(XCtx *c) {
+    u32 g = arg_i(c, 0);
+    for (unsigned i = 0; i < g_finds_n; i++)
+        if (g_finds[i].guest == g) { FindClose(g_finds[i].host); memmove(&g_finds[i], &g_finds[i + 1], (g_finds_n - i - 1) * sizeof g_finds[0]); g_finds_n--; c->eax = 1; ret_std(c, 4); return; }
+    c->eax = 0;
+    ret_std(c, 4);
+}
+
+/* A handle can be a file now, so a close has to actually release it. */
+static void imp_CloseHandle(XCtx *c) {
+    u32 g = arg_i(c, 0);
+    HANDLE h = fh_take(g);
+    if (h) { CloseHandle(h); c->eax = 1; ret_std(c, 4); return; }
+    GThread *t = thread_by_handle(g);
+    if (t && t->h) { CloseHandle(t->h); t->h = 0; c->eax = 1; ret_std(c, 4); return; }
+    c->eax = 1;
+    ret_std(c, 4);
+}
 
 /* ---- the guest formatter ----
  * The CRT's printf family with its arguments on the guest stack. The format
@@ -1008,26 +1288,74 @@ static void imp_sprintf(XCtx *c) {
     (void)used;
 }
 
+/* vsprintf_s(buf, cap, fmt, va_list): the guest's va_list is already a pointer
+ * to the argument words, which is exactly what fmt_guest walks. */
+static void imp_vsprintf_s(XCtx *c) {
+    u32 buf = arg_i(c, 0), cap = arg_i(c, 1), f = arg_i(c, 2), ap = arg_i(c, 3);
+    if (!buf || cap == 0 || !f) { c->eax = 0xffffffffu; ret_cdecl(c); return; }
+    int used = 0;
+    int n = fmt_guest((char *)(xrc_mem + buf), cap, (const char *)(xrc_mem + f), ap, &used);
+    c->eax = (u32)n;
+    ret_cdecl(c);
+    (void)used;
+}
+
+/* vswprintf_s: format as narrow, then widen. The guest's wide strings are
+ * UTF-16, and every format the game uses here is ASCII. */
+static void imp_vswprintf_s(XCtx *c) {
+    u32 buf = arg_i(c, 0), cap = arg_i(c, 1), f = arg_i(c, 2), ap = arg_i(c, 3);
+    static char tmp[8192];
+    if (!buf || cap == 0 || !f) { c->eax = 0xffffffffu; ret_cdecl(c); return; }
+    int used = 0;
+    int n = fmt_guest(tmp, sizeof tmp, (const char *)(xrc_mem + f), ap, &used);
+    if (n < 0) n = 0;
+    if ((u32)n > cap - 1) n = (int)(cap - 1);
+    u16 *w = (u16 *)(xrc_mem + buf);
+    for (int i = 0; i < n; i++) w[i] = (u8)tmp[i];
+    w[n] = 0;
+    c->eax = (u32)n;
+    ret_cdecl(c);
+    (void)used;
+}
+
 /* ---- wide strings (the CRT's wcs* family) ---- */
 /* A thread that is created but never runs: the handle is valid and already
  * signalled, so a join returns immediately. Real guest threads come later. */
 /* The thread is created but not started: running it inline here proved wrong -
  * it runs before its prerequisites exist and the first virtual call lands on
  * null. Real guest threads are the fix, not a synchronous call. */
-static void imp__beginthreadex(XCtx *c) {
-    u32 start = arg_i(c, 2), argp = arg_i(c, 3), ptid = arg_i(c, 5);
-    if (ptid) *(u32 *)(xrc_mem + ptid) = 1;
-    if (g_thread_count >= MAX_THREADS) { c->eax = 0x00040001u; ret_cdecl(c); return; }
+/* The pool's workers are started by _beginthreadex, so the translated entry is
+ * reached directly rather than through a function pointer the guest sets up. */
+static u32 spawn_guest(u32 start, u32 argp, u32 ptid) {
+    if (g_thread_count >= MAX_THREADS) return 0x00040001u;
     GThread *t = &g_threads[g_thread_count];
     t->start = start;
     t->arg = argp;
     t->handle = 0x00040001u + g_thread_count;
     t->h = CreateThread(0, 0, host_thread, t, 0, 0);
+    t->tid = t->h ? (u32)GetThreadId(t->h) : 0;
     g_thread_count++;
+    /* The id out-parameter is the pool's join key: OpenThread looks a worker up
+     * by it. Reporting one constant for all of them makes every join miss. */
+    if (ptid) *(u32 *)(xrc_mem + ptid) = t->tid;
     fprintf(stderr, "runtime: thread %08x started at %08x, block %08x -> fn %08x arg %08x\n", t->handle, start, t->arg,*(u32 *)(xrc_mem + t->arg + 8),*(u32 *)(xrc_mem + t->arg + 0xc));
-    c->eax = t->handle;
+    return t->handle;
+}
+
+static void imp__beginthreadex(XCtx *c) {
+    c->eax = spawn_guest(arg_i(c, 2), arg_i(c, 3), arg_i(c, 5));
     ret_cdecl(c);
 }
+
+static void imp__beginthread(XCtx *c) {
+    c->eax = spawn_guest(arg_i(c, 0), arg_i(c, 2), 0);
+    ret_cdecl(c);
+}
+
+/* The worker's last act: the guest thread ends here, like the CRT does, so the
+ * dispatch of this thread's context simply stops. */
+static void imp__endthreadex(XCtx *c) { ExitThread(arg_i(c, 0)); }
+static void imp__endthread(XCtx *c) { ExitThread(0); }
 static void imp_wcscpy_s(XCtx *c) { wcscpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
 static void imp_wcsncpy_s(XCtx *c) { wcsncpy((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2)), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
 static void imp_wcscat_s(XCtx *c) { wcscat((wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
@@ -1199,6 +1527,24 @@ static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %
     fflush(stderr); ExitProcess(arg_i(c, 0)); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
+
+/* ---- progress watchdog (XRC_WATCH=1) ----
+ * Guest code that spins never reaches an import, and the translated functions
+ * do not report an eip, so the order in which imports were first reached is the
+ * cheapest honest answer to "how far did startup get?". */
+static DWORD WINAPI watchdog(LPVOID p) {
+    (void)p;
+    unsigned last = 0;
+    for (;;) {
+        Sleep(3000);
+        fprintf(stderr, "runtime: --- imports %u, distinct %u (window %u), %llu bytes read ---\n", imp_ring_n, imp_nfirst, imp_ring_n - last, g_read_bytes);
+        for (unsigned i = 0; i < imp_nfirst; i++)
+            fprintf(stderr, "runtime:   %3u %s\n", i, imp_name[imp_first[i]]);
+        fflush(stderr);
+        last = imp_ring_n;
+    }
+    return 0;
+}
 static void imp_realloc(XCtx *c) {
     u32 old = arg_i(c, 0), n = arg_i(c, 1);
     void *p = galloc(n ? n : 1);
@@ -1232,6 +1578,14 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!SetCurrentDirectoryA", imp_SetCurrentDirectoryA},
     {"KERNEL32.dll!GetCurrentDirectoryA", imp_GetCurrentDirectoryA},
     {"KERNEL32.dll!CreateDirectoryA", imp_CreateDirectoryA},
+    {"KERNEL32.dll!CreateFileA", imp_CreateFileA},
+    {"KERNEL32.dll!ReadFile", imp_ReadFile},
+    {"KERNEL32.dll!WriteFile", imp_WriteFile},
+    {"KERNEL32.dll!SetFilePointer", imp_SetFilePointer},
+    {"KERNEL32.dll!GetFileSize", imp_GetFileSize},
+    {"KERNEL32.dll!GetFileType", imp_GetFileType},
+    {"KERNEL32.dll!FlushFileBuffers", imp_FlushFileBuffers},
+    {"KERNEL32.dll!MoveFileA", imp_MoveFileA},
     {"KERNEL32.dll!GetFileAttributesA", imp_GetFileAttributesA},
     {"KERNEL32.dll!DeleteFileA", imp_DeleteFileA},
     {"KERNEL32.dll!GetTickCount", imp_GetTickCount},
@@ -1302,6 +1656,8 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!SetThreadPriorityBoost", imp_SetThreadPriorityBoost},
     {"KERNEL32.dll!SetThreadPriority", imp_SetThreadPriority},
     {"KERNEL32.dll!GetThreadPriority", imp_GetThreadPriority},
+    {"KERNEL32.dll!GetProcessAffinityMask", imp_GetProcessAffinityMask},
+    {"KERNEL32.dll!SetThreadAffinityMask", imp_SetThreadAffinityMask},
     {"KERNEL32.dll!CloseHandle", imp_CloseHandle},
     {"KERNEL32.dll!GetExitCodeThread", imp_GetExitCodeThread},
     {"KERNEL32.dll!ResumeThread", imp_ResumeThread},
@@ -1338,6 +1694,7 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!GetClientRect", imp_GetClientRect},
     {"USER32.dll!GetSystemMetrics", imp_GetSystemMetrics},
     {"KERNEL32.dll!SetUnhandledExceptionFilter", imp_SetUnhandledExceptionFilter},
+    {"KERNEL32.dll!RaiseException", imp_RaiseException},
     {"KERNEL32.dll!UnhandledExceptionFilter", imp_UnhandledExceptionFilter},
     {"KERNEL32.dll!InterlockedIncrement", imp_InterlockedIncrement},
     {"KERNEL32.dll!InterlockedDecrement", imp_InterlockedDecrement},
@@ -1382,6 +1739,8 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!malloc", imp_malloc},
     {"MSVCR100.dll!exit", imp_exit},
     {"MSVCR100.dll!sprintf_s", imp_sprintf_s},
+    {"MSVCR100.dll!vsprintf_s", imp_vsprintf_s},
+    {"MSVCR100.dll!vswprintf_s", imp_vswprintf_s},
     {"MSVCR100.dll!__set_app_type", imp___set_app_type},
     {"MSVCR100.dll!__setusermatherr", imp___setusermatherr},
     {"MSVCR100.dll!_set_fmode", imp__set_fmode},
@@ -1404,6 +1763,9 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!_atexit", imp__atexit},
     {"MSVCR100.dll!_splitpath_s", imp__splitpath_s},
     {"MSVCR100.dll!_beginthreadex", imp__beginthreadex},
+    {"MSVCR100.dll!_beginthread", imp__beginthread},
+    {"MSVCR100.dll!_endthreadex", imp__endthreadex},
+    {"MSVCR100.dll!_endthread", imp__endthread},
     {"MSVCR100.dll!wcscpy_s", imp_wcscpy_s},
     {"MSVCR100.dll!wcsncpy_s", imp_wcsncpy_s},
     {"MSVCR100.dll!wcscat_s", imp_wcscat_s},
@@ -1555,7 +1917,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
 
     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
         unsigned i = (t - IMP_BASE) / IMP_STRIDE;
-        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++; return; }
+        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++; if (!imp_seen[i]) { imp_seen[i] = 1; imp_first[imp_nfirst++] = i; } return; }
         if (i < imp_count) {
             fprintf(stderr, "runtime: import not implemented: %s (eip %08x)\n", imp_name[i], c->eip);
         } else {
@@ -1704,6 +2066,15 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* The path the guest sees as its own: the executable it was asked to run,
+     * resolved. Every directory the game derives comes from this. */
+    {
+        char full[1024];
+        DWORD n = GetFullPathNameA(argv[1], sizeof full, full, 0);
+        if (n && n < sizeof full) memcpy(g_exe_path, full, n + 1);
+        else snprintf(g_exe_path, sizeof g_exe_path, "%s", argv[1]);
+    }
+
     fprintf(stderr, "step: start\
 "); fflush(stderr);
     xrc_tls_slot = TlsAlloc();
@@ -1746,6 +2117,7 @@ int main(int argc, char **argv) {
 
     XFn f = translation_of(entry);
     if (!f) die("no translation of the entry point %08x", entry);
+    if (getenv("XRC_WATCH")) CreateThread(0, 0, watchdog, 0, 0, 0);
     fprintf(stderr, "step: calling entry\
 "); fflush(stderr);
     f(&c);
