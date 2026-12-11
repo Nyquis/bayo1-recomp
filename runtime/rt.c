@@ -346,6 +346,7 @@ static void run_initterm(XCtx *c, u32 begin, u32 end) {
     for (u32 p = begin; p + 4 <= end; p += 4) {
         u32 fn = *(u32 *)(xrc_mem + p);
         if (!fn) continue;
+        if (getenv("XRC_TRACE")) fprintf(stderr, "  init %08x\n", fn);
         c->esp = saved - 4;
         *(u32 *)(xrc_mem + c->esp) = 0;
         xrc_dispatch(c, fn);

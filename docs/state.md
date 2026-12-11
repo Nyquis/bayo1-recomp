@@ -45,14 +45,18 @@ map splits a real function and makes things worse — tried, reverted.
 
 Next, in order:
 
-1. Log the three initialiser addresses before calling each, so the crashing
-   constructor is named rather than inferred from dispatch index 199.
-2. The object printed on failure (`0x050A6698`) has a null vtable; find who
-   should write it, now that `.data` is mapped at the correct address.
-3. `0x00442740 + 0x68 = 0x004427A8` — the target looks like a vtable slot
-   indexed off a *code* address, which suggests something stored a function
-   pointer where an object pointer belongs.
-4. Keep `GetProcAddress` / `LoadLibraryA` in mind: both still return 0.
+1. ~~Log the three initialiser addresses~~ **Done (2026-12-11).** 23
+   initialisers run; the last is `0x00D7B390`, which constructs the global at
+   **`0x50A57D0`** through the constructor `0x00442D60`.
+2. `0x00442D60` builds sub-objects at `+0x4C4` (16 of them), `+0x5C4`,
+   `+0x774`, `+0x1038`, `+0x18FC`, calling `0x00442740` for each. The bad
+   pointer appears inside that chain — and the bogus return address equals the
+   object's own base (`0x50A57D0`), which is a return-address/stack mixup, not
+   a missing function.
+3. Instrument the calls inside `0x00442740` (esp and eip per call) and compare
+   against the disassembly; also check the helper `0x00C5C2D0` it calls
+   repeatedly for a mistranslation.
+4. `GetProcAddress` / `LoadLibraryA` still return 0 — keep both in mind.
 
 ## Commands
 
