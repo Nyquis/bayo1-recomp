@@ -5,19 +5,21 @@ transcript. Update this file at the end of every working session.
 
 ## Status
 
-Phase 1 (boot) is **done**. The game opens its own window, starts and joins its
-twelve-worker pool, mounts `data/data00_jp.cpk`, boots its engine subsystems and
-reaches the renderer:
+Phase 1 (boot) and Phase 2 (the device) are **done**, and the game presents
+frames. It opens its window, initialises Steam, DirectInput, D3DX and the
+D3D9Ex device over DXVK, boots its subsystems, uploads geometry and presents:
 
 ```
-runtime: CreateWindowExA -> host 00000000960C60, guest 00010001
-runtime: CreateFileA "...\data\data00_jp.cpk" -> ok
-runtime: Direct3DCreate9Ex(00000020) reached
+runtime: d3d9 loaded from ...\work\dxvk\3.2.1\x64\d3d9.dll
+runtime: IDirect3D9Ex::CreateDeviceEx -> 00000000
+runtime: Present -> 00000000
+runtime: Reset(3440x1440, 1 Hz) -> 00000000
+runtime: Present -> 00000000
 ```
 
-Phase 2 (the device) is the current work: `Direct3DCreate9Ex` returns
-`D3DERR_INVALIDCALL` from the stub, so the game cannot create the device and
-never presents a frame.
+After the reset the game streams its CPK data (tens of MB per second) while it
+presents; a 60 s run stays alive. The next work is the frame loop itself
+(verifying it keeps presenting after loading, then input, audio and saves).
 
 ## What works
 
@@ -107,37 +109,49 @@ DXVK initialises fully — Vulkan device on the RTX 4090, descriptor-heap bindin
 model — and on 1.10.3 creates the presenter and a real Vulkan swap chain
 (1264x681, `VK_FORMAT_R8G8B8A8_UNORM`, 2 images) before faulting.
 
-## The current blocker: D3DX texture creation
+## Startup path: what had to be right
 
-The device works through DXVK, the game compiles its `vs_3_0` shader, gets its
-`ID3DXConstantTable`, sets shader constants - and now asks for textures:
+Everything below was found from the failing run, in this order, and each line
+was measured rather than assumed:
 
-```
-runtime: IDirect3D9Ex::CreateDeviceEx -> 00000000
-runtime: D3DXCompileShader(VS, vs_3_0) -> 00000000, 344 bytes
-runtime: D3DXGetShaderConstantTable -> 00000000
-runtime: import not implemented: d3dx9_43.dll!D3DXCreateTexture
-```
+- **Steam interfaces.** `0x00C17B90` asks for 21 interfaces, and the methods of
+  the objects it gets back take one stack word at slots 3, 5, 8, `0x2C` and
+  `0x34` (call sites `0x00C7734E`, `0x00C773BE`, `0x00C777A6`, `0x00C85318`).
+  The `SteamClient` table is a different table because there the same slot
+  carries three arguments. Names, slots and arities: [steam-interfaces.md](steam-interfaces.md).
+- **DirectInput.** `CreateDevice` hands out a fake `IDirectInputDevice8` whose
+  slot arities are the ones its callers use (Release/Acquire/Unacquire one
+  word, SetDataFormat two, GetDeviceState/SetCooperativeLevel three). The game
+  keeps that device at `0x05BCF908` and polls it every frame.
+- **D3DX math.** The Vec3/Matrix/Quaternion helpers are implemented in C
+  (stdcall, row-major), along with `GetKeyNameText`, `wcstombs`, the SSE2 libm
+  helpers, the registry reads (`RegOpenKeyExA`/`RegCreateKeyExA`/
+  `RegQueryValueExA`: a fresh install has no values) and XInput (no pad).
+- **Thread startup order.** `_beginthread` threads are created suspended and
+  resumed at the creator's next dispatch. `0x00C7BBD0` records "thread running"
+  (`0x05BEA8BC`) immediately after `_beginthread` returns; on `0x00C7BB20` that
+  worker can finish before that store, and the shutdown wait at `0x00C7B330`
+  then waits forever for a dead thread.
+- **Messages.** A queue belongs to the thread that owns the window, so worker
+  threads pumping `PeekMessage(NULL)` do not drain the main window's queue.
+  `WM_PAINT` is validated when dequeued: the window is painted by the
+  swapchain, never by GDI, and an unvalidated paint message is re-posted
+  forever, which starves a loop that renders when the queue is empty.
+- **Device.** `Reset` is marshalled through the presentation-parameters helper.
+  `IDirect3DTexture9::GetSurfaceLevel` wraps the returned surface; `d3d_wrap`
+  deduplicates by `(kind, host)` and AddRefs on reuse, because repeated calls
+  return the same surface and re-wrapping it exhausted the object table.
 
-`D3DXCreateTexture`, `D3DXCreateCubeTexture`,
-`D3DXCreateTextureFromFileInMemoryEx` and
-`D3DXCreateCubeTextureFromFileInMemoryEx` are implemented: device translated,
-source bytes rebound into guest memory, returned interface wrapped. One thing
-learned: the game passes its **own** device wrapper to D3DX, not the object this
-runtime returned, so the device is resolved by falling back to the live device -
-the same rule the vtable dispatchers already followed.
+## Known gaps
 
-The run now stops on a return-address check just after the texture work:
+- The run stalls after a few presents while it streams assets; a long run
+  should be checked to confirm the frame loop continues.
+- Input is answered but not read: DirectInput reports a connected device with
+  no keys, XInput reports no pad.
+- Audio is not implemented; the game tolerates the interface but emits nothing.
+- Saves: the registry layer reads nothing, so the game starts from defaults.
+  Writing has not been exercised (the file layer only reads).
 
-```
-runtime: call to 00cf2330 returned to 00000000, expected 00000000
-```
-
-Both addresses are zero, so the callee's own `ret` popped a zero - something is
-pushing a null return address, or a call is being made with the stack already
-misaligned by one pop. The first thing to check is the arity of each D3DX import
-that ran before it (`WINAPI`, so the callee pops): `D3DXCreateTexture` is eight
-parameters, the two `FromFileInMemoryEx` fifteen and fourteen.
 ## Tools that now exist
 
 - **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,
@@ -175,8 +189,12 @@ must be the install or the CPK is never found:
 
 ```shell
 cd "<Steam library>/steamapps/common/Bayonetta"
-<repo>/work/BayonettaRecomp.exe Bayonetta.exe
+XRC_D3D9_PATH="<repo>/work/dxvk/3.2.1/x64/d3d9.dll" <repo>/work/BayonettaRecomp.exe Bayonetta.exe
 ```
+
+`XRC_D3D9_PATH` selects the DXVK build; without it the runtime looks for
+`dxvk/x64/d3d9.dll` beside the executable. `XRC_WATCH=1` adds the progress
+watchdog, `XRC_DEBUG=1` the per-call detail.
 
 Nothing is written to the install today; the file layer only reads. Write
 redirection has to exist before saves are exercised.
