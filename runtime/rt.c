@@ -1714,6 +1714,50 @@ static void imp_DirectInput8Create(XCtx *c) {
     c->eax = 0;
     ret_std(c, 20);
 }
+/* ---- fake Steam interfaces ----
+ * SteamClient, SteamUser, SteamUtils and friends have different signatures at
+ * the same slot index, so one shared table cannot serve them: slot 0x2c takes
+ * three arguments from SteamClient and one from the interface SteamUser-ish
+ * object. Each requested interface therefore gets its own table.
+ *
+ * Arity per slot, as read from the call sites in the binary:
+ *   0x14 ( 5) 3 args   0x20 ( 8) 1 arg    0x24 ( 9) 2 args
+ *   0x28 (10) 3 args   0x2c (11) 3 args   0x34 (13) 3 args
+ *   0x3c (15) 3 args
+ * A slot with no entry answers zero and pops nothing; that is only safe where
+ * the call site pushes nothing. */
+static const unsigned char steam_args[40] = {
+    0,0,0,0,0, 3,0,0, 1, 2, 3, 3, 0, 3, 0, 3,   /* 0..15 */
+    0,0,0,0,0, 0,0,0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+static u32 g_vt_steam_iface;
+static unsigned g_vt_base_steam;
+
+static void steam_method(XCtx *c) {
+    unsigned slot = g_vtb_i - g_vt_base_steam;
+    u32 self = arg_i(c, 0);           /* not a stack this, but harmless: unused */
+    (void)self;
+    if (slot < 40) { c->eax = 0; c->edx = 0; ret_std(c, 4 * steam_args[slot]); return; }
+    fatal_exit(6);
+}
+
+/* one object per requested interface name */
+static u32 steam_iface_object(const char *name) {
+    static struct { u32 guest; char name[32]; } known[16];
+    static unsigned n;
+    for (unsigned i = 0; i < n; i++)
+        if (name && !strncmp(known[i].name, name, sizeof known[i].name)) return known[i].guest;
+    u32 g = (u32)((u8 *)galloc(8) - xrc_mem);
+    memset(xrc_mem + g, 0, 8);
+    *(u32 *)(xrc_mem + g) = g_vt_steam_iface;
+    if (n < 16) {
+        known[n].guest = g;
+        snprintf(known[n].name, sizeof known[n].name, "%s", name ? name : "");
+        n++;
+    }
+    return g;
+}
 static void build_d3d_vtables(void) {
     g_vt_base_d3d9 = vtb_n;
     g_vt_d3d9 = (u32)((u8 *)galloc(D3D9_SLOT_COUNT * 4) - xrc_mem);
@@ -1730,6 +1774,9 @@ static void build_d3d_vtables(void) {
     for (unsigned i = 0; i < QUERY_SLOT_COUNT; i++)
         *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
 
+    g_vt_base_steam = vtb_n;
+    g_vt_steam_iface = (u32)((u8 *)galloc(40 * 4) - xrc_mem);
+    for (int i = 0; i < 40; i++) *(u32 *)(xrc_mem + g_vt_steam_iface + i * 4) = vtb_add(steam_method);
     g_vt_base_di8 = vtb_n;
     g_vt_di8 = (u32)((u8 *)galloc(11 * 4) - xrc_mem);
     for (int i = 0; i < 11; i++) *(u32 *)(xrc_mem + g_vt_di8 + i * 4) = vtb_add(di8_method);
@@ -3008,6 +3055,10 @@ static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+/* Per-interface objects were tried and reverted: returning a fresh object here
+ * left the client pointer the game keeps at 0x05B6BE6C null, because the client
+ * is not obtained through this call. Until that is understood, every interface
+ * keeps using the one shared client object. */
 static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = g_steam_client; ret_cdecl(c); }
 
 static void fill_tm(u32 dst, const struct tm *t) {
