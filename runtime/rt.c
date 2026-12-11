@@ -172,6 +172,10 @@ void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
 
 void xrc_probe(u32 a) { fprintf(stderr, "runtime: probe [%08x] = %08x\n", a, *(u32 *)(xrc_mem + a)); }
 void xrc_mark(int n) { fprintf(stderr, "runtime: mark %d\n", n); }
+/* ---- WINMM: the timer resolution calls, nothing else ---- */
+static void imp_timeBeginPeriod(XCtx *c) { timeBeginPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
+static void imp_timeEndPeriod(XCtx *c) { timeEndPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
+static void imp_timeGetTime(XCtx *c) { c->eax = (u32)timeGetTime(); ret_std(c, 0); }
 /* ---- the host window ----
  * The guest asks for a window; the host needs a real HWND because that is what
  * DXVK presents into. One window, one guest handle, message pump in between. */
@@ -282,6 +286,22 @@ static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
 static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 
+/* ---- a fake ISteamUser ----
+ * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
+ * It only needs a user object at this point: vtable slot 2 (+0x08) is
+ * GetSteamID, which returns an 8-byte id through the caller's buffer. */
+static u32 g_steam_user;
+static u64 g_steamid = 0x01100001000707F6ull;   /* AppID 460790, the Steam build's */
+
+static void vtb_steamid(XCtx *c) {
+    u32 p = arg_i(c, 0);
+    if (p) {
+        *(u32 *)(xrc_mem + p) = (u32)g_steamid;
+        *(u32 *)(xrc_mem + p + 4) = (u32)(g_steamid >> 32);
+    }
+    c->eax = p;
+    ret_std(c, 4);
+}
 static u32 g_vt_streambuf, g_vt_ios;
 
 static void build_vtables(void) {
@@ -297,6 +317,12 @@ static void build_vtables(void) {
     u32 ios = (u32)((u8 *)galloc(15 * 4) - xrc_mem);
     for (int i = 0; i < 15; i++) *(u32 *)(xrc_mem + ios + i * 4) = *(u32 *)(xrc_mem + sb + i * 4);
     g_vt_ios = ios;
+
+    u32 svt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
+    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + svt + i * 4) = vtb_add(i == 2 ? vtb_steamid : vtb_zero0);
+    u32 sobj = (u32)((u8 *)galloc(4) - xrc_mem);
+    *(u32 *)(xrc_mem + sobj) = svt;
+    g_steam_user = sobj;
 }
 /* ---- MSVCP100: the iostream layer the game logs through ----
  * These are MSVC 2010 member functions: `this` in ecx, callee pops the
@@ -372,6 +398,20 @@ static void imp_SetCursor(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_ShowCursor(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_GetSystemMetrics2(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_AdjustWindowRect(XCtx *c) { s32 *r = (s32 *)arg_p(c, 0); r[2] += 8; r[3] += 31; c->eax = 1; ret_std(c, 12); }
+
+static void imp_LoadCursorFromFileA(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void imp_ClipCursor(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_GetCursorPos(XCtx *c) { u32 *p = (u32 *)arg_p(c, 0); p[0] = 0; p[1] = 0; c->eax = 1; ret_std(c, 4); }
+static void imp_SetCursorPos(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_ClientToScreen(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_ScreenToClient(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_GetWindowTextA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+static void imp_LoadIconA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
+static void imp_UnregisterClassA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
+static void imp_SetClassLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
+static void imp_SendMessageA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_DefWindowProcA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
+static void imp_FindWindowA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 
 static void imp_GetWindowRect(XCtx *c) {
     s32 *r = (s32 *)arg_p(c, 1);
@@ -905,12 +945,12 @@ static void imp_SteamAPI_UnregisterCallback(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RegisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_UnregisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RunCallbacks(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_Init(XCtx *c) { c->eax = 0; ret_cdecl(c); } /* offline: no interfaces are provided */
+static void imp_SteamAPI_Init(XCtx *c) { c->eax = 1; ret_cdecl(c); } /* the game aborts when this fails */
 static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
 static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
-static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = 0; ret_cdecl(c); }
+static void imp_SteamInternal_CreateInterface(XCtx *c) { c->eax = g_steam_user; ret_cdecl(c); }
 
 static void fill_tm(u32 dst, const struct tm *t) {
     s32 *p = (s32 *)(xrc_mem + dst);
@@ -1054,7 +1094,23 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!LoadCursorA", imp_LoadCursorA},
     {"USER32.dll!SetCursor", imp_SetCursor},
     {"USER32.dll!ShowCursor", imp_ShowCursor},
+    {"WINMM.dll!timeBeginPeriod", imp_timeBeginPeriod},
+    {"WINMM.dll!timeEndPeriod", imp_timeEndPeriod},
+    {"WINMM.dll!timeGetTime", imp_timeGetTime},
     {"USER32.dll!AdjustWindowRect", imp_AdjustWindowRect},
+    {"USER32.dll!LoadCursorFromFileA", imp_LoadCursorFromFileA},
+    {"USER32.dll!ClipCursor", imp_ClipCursor},
+    {"USER32.dll!GetCursorPos", imp_GetCursorPos},
+    {"USER32.dll!SetCursorPos", imp_SetCursorPos},
+    {"USER32.dll!ClientToScreen", imp_ClientToScreen},
+    {"USER32.dll!ScreenToClient", imp_ScreenToClient},
+    {"USER32.dll!GetWindowTextA", imp_GetWindowTextA},
+    {"USER32.dll!LoadIconA", imp_LoadIconA},
+    {"USER32.dll!UnregisterClassA", imp_UnregisterClassA},
+    {"USER32.dll!SetClassLongA", imp_SetClassLongA},
+    {"USER32.dll!SendMessageA", imp_SendMessageA},
+    {"USER32.dll!DefWindowProcA", imp_DefWindowProcA},
+    {"USER32.dll!FindWindowA", imp_FindWindowA},
     {"USER32.dll!GetWindowRect", imp_GetWindowRect},
     {"USER32.dll!GetClientRect", imp_GetClientRect},
     {"USER32.dll!GetSystemMetrics", imp_GetSystemMetrics},
@@ -1182,6 +1238,12 @@ static void (*lookup_import(const char *name))(XCtx *) {
  * xrc can leave a function untranslated and let the runtime supply it. Logging
  * is the first candidate: building the game's std::ostream needs MSVC's whole
  * iostream object model, and nothing else in startup depends on the log. */
+static void manual_ok(XCtx *c) {
+    c->eax = 1;
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
+
 static void manual_skip_log(XCtx *c) {
     c->eip = *(u32 *)(xrc_mem + c->esp);
     c->esp += 4;
@@ -1189,6 +1251,7 @@ static void manual_skip_log(XCtx *c) {
 
 static const struct { u32 addr; void (*fn)(XCtx *); const char *why; } manual_fns[] = {
     {0x00413750u, manual_skip_log, "logging setup (std::ostream) skipped"},
+    {0x00c77fd0u, manual_ok, "Steam init replaced: no Steamworks yet"},
 };
 static unsigned trace_n;
 static int trace_on(void) {
