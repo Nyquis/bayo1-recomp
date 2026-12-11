@@ -107,26 +107,20 @@ DXVK initialises fully — Vulkan device on the RTX 4090, descriptor-heap bindin
 model — and on 1.10.3 creates the presenter and a real Vulkan swap chain
 (1264x681, `VK_FORMAT_R8G8B8A8_UNORM`, 2 images) before faulting.
 
-## The current blocker: D3DX constant tables
+## The current blocker: D3DX texture creation
 
+The device works through DXVK, the game compiles its `vs_3_0` shader, gets its
+`ID3DXConstantTable`, sets shader constants - and now asks for textures:
 
+```
+runtime: IDirect3D9Ex::CreateDeviceEx -> 00000000
+runtime: D3DXCompileShader(VS, vs_3_0) -> 00000000, 344 bytes
+runtime: D3DXGetShaderConstantTable -> 00000000
+runtime: import not implemented: d3dx9_43.dll!D3DXCreateTexture
+```
 
-A minimal native x64 program (`work/dxvktest.c`) creating the same window and
-device with the same parameters against the same DLL **succeeds and presents five
-frames**, with the guest-memory reservation and the adapter queries in place. So
-the fault is a property of our process, not of the parameters or the DXVK
-version. What has been eliminated by measurement, and the untested candidates
-that remain, are listed in [dxvk.md](dxvk.md).
-
-Two real bugs came out of this and are fixed: `AutoDepthStencilFormat` is now
-cleared when `EnableAutoDepthStencil` is off (D3D9 documents it as ignored; DXVK
-validates it and rejects the device), and `CoInitializeEx`/`OleInitialize` now
-initialise COM for real instead of claiming success.
-
-Next: reproduce our process in the control one property at a time — the twelve
-idle guest threads, then DXVK loading after the guest heap has grown, then the
-window pre-dating the DLL.
-
+Next: `D3DXCreateTexture` and `D3DXCreateTextureFromFileInMemoryEx` (the game's
+texture loader), then the D3DX matrix helpers. All forwarding work now.
 ## Tools that now exist
 
 - **Progress watchdog**: `XRC_WATCH=1` prints every 3 s how many imports ran,

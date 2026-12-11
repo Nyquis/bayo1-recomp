@@ -93,7 +93,12 @@ function Get-Slots([string]$iface) {
                     if ($p -match '\*\*') { $hard = $true; $hardMask = $hardMask -bor (1 -shl $k) }
                     else { $inMask = $inMask -bor (1 -shl $k) }
                 }
-                if ($p -match 'HWND|D3DPRESENT_PARAMETERS|float|double|FLOAT|HMONITOR|LPCSTR|LPDI') {
+                # a bare float/double cannot be forwarded (different register
+                # class on x64), but a pointer to one is just a guest pointer
+                if ($p -match 'HWND|D3DPRESENT_PARAMETERS|HMONITOR') {
+                    $hard = $true; $hardMask = $hardMask -bor (1 -shl $k)
+                }
+                elseif (($p -notmatch '\*') -and ($p -match 'float|double|FLOAT')) {
                     $hard = $true; $hardMask = $hardMask -bor (1 -shl $k)
                 }
                 # a pointer that is no interface is a guest pointer: host code must

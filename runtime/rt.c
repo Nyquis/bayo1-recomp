@@ -442,7 +442,7 @@ static u32 g_co_init;
  * the guest stack balanced. */
 #define VTB_BASE 0xfe000000u
 #define VTB_STRIDE 16u
-#define VTB_MAX 512u
+#define VTB_MAX 1024u
 
 static void (*vtb_fn[VTB_MAX])(XCtx *);
 static unsigned vtb_n;
@@ -1506,6 +1506,160 @@ static void dev_method(XCtx *c) {
     }
 }
 
+/* ---- D3DX constant tables ----
+ * The compiled shader's constant table is another COM interface, and its
+ * D3DXHANDLEs are pointers *into* the shader blob. The guest cannot hold a host
+ * pointer, so a handle is handed out as an offset into the guest copy of the
+ * same blob and translated back on the way in - a bijection, not a lookup. */
+#define D3DK_CT 33u
+static u32 g_vt_ct;
+static unsigned g_vt_base_ct;
+
+/* the guest copy of the table's blob, made once */
+static u32 ct_blob(D3DEntry *o) {
+    if (!o->extra) {
+        ID3DXBuffer *b = (ID3DXBuffer *)o->host;
+        u32 n = b->lpVtbl->GetBufferSize(b);
+        if (n) {
+            u32 g = (u32)((u8 *)galloc(n) - xrc_mem);
+            memcpy(xrc_mem + g, b->lpVtbl->GetBufferPointer(b), n);
+            o->extra = g;
+        }
+    }
+    return o->extra;
+}
+
+/* A D3DXHANDLE is an opaque pointer into D3DX's own structures - it is not
+ * reliably an offset into the blob, so it is mapped rather than computed: the
+ * guest gets a small id, and the id maps back to the host pointer. */
+static struct { u32 g; D3DXHANDLE h; } g_cth[1024];
+static unsigned g_ctn;
+
+static u32 ct_handle_out(D3DEntry *o, D3DXHANDLE h) {
+    (void)o;
+    if (!h) return 0;
+    for (unsigned i = 0; i < g_ctn; i++)
+        if (g_cth[i].h == h) return g_cth[i].g;
+    if (g_ctn >= 1024) return 0;
+    g_cth[g_ctn].g = 0x30000000u + g_ctn * 4u;
+    g_cth[g_ctn].h = h;
+    return g_cth[g_ctn++].g;
+}
+
+static D3DXHANDLE ct_handle_in(D3DEntry *o, u32 g) {
+    (void)o;
+    for (unsigned i = 0; i < g_ctn; i++)
+        if (g_cth[i].g == g) return g_cth[i].h;
+    return 0;
+}
+static void ct_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    ID3DXConstantTable *ct = o ? (ID3DXConstantTable *)o->host : 0;
+    unsigned slot = g_vtb_i - g_vt_base_ct;
+    if (!ct) { fprintf(stderr, "runtime: ID3DXConstantTable slot %u on no host table\n", slot); ExitProcess(6); }
+    IDirect3DDevice9 *dev = (IDirect3DDevice9 *)d3d_host_of(DARG(0));
+
+    switch (slot) {
+    case D3D_SLOT(ID3DXConstantTableVtbl, QueryInterface): {
+        u32 ppv = DARG(1);
+        if (ppv) *(u32 *)(xrc_mem + ppv) = o->guest;
+        d3d_addref(o);
+        c->eax = 0;
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(ID3DXConstantTableVtbl, AddRef): d3d_addref(o); c->eax = o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, Release): { u32 r = o->refs - 1; d3d_release(o); c->eax = r; } ret_std(c, 4); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetBufferPointer): c->eax = ct_blob(o); ret_std(c, 4); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetBufferSize):
+        c->eax = ((ID3DXBuffer *)ct)->lpVtbl->GetBufferSize((ID3DXBuffer *)ct); ret_std(c, 4); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetDesc): {
+        D3DXCONSTANTTABLE_DESC d;
+        memset(&d, 0, sizeof d);
+        HRESULT hr = ct->lpVtbl->GetDesc(ct, &d);
+        /* the struct is char[256] + two DWORDs on both sides */
+        if (SUCCEEDED(hr) && DARG(0)) memcpy(xrc_mem + DARG(0), &d, sizeof d);
+        c->eax = (u32)hr; ret_std(c, 8);
+        break;
+    }
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetConstantByName): {
+        const char *name = DARG(1) ? (const char *)(xrc_mem + DARG(1)) : 0;
+        D3DXHANDLE h = ct->lpVtbl->GetConstantByName(ct, ct_handle_in(o, DARG(0)), name);
+        c->eax = ct_handle_out(o, h);
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetConstant): {
+        D3DXHANDLE h = ct->lpVtbl->GetConstant(ct, ct_handle_in(o, DARG(0)), (UINT)DARG(1));
+        c->eax = ct_handle_out(o, h);
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetSamplerIndex):
+        c->eax = ct->lpVtbl->GetSamplerIndex(ct, ct_handle_in(o, DARG(0))); ret_std(c, 8); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, GetConstantElement): {
+        D3DXHANDLE h = ct->lpVtbl->GetConstantElement(ct, ct_handle_in(o, DARG(0)), (UINT)DARG(1));
+        c->eax = ct_handle_out(o, h);
+        ret_std(c, 12);
+        break;
+    }
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetBoolArray):
+        c->eax = (u32)ct->lpVtbl->SetBoolArray(ct, dev, ct_handle_in(o, DARG(1)),
+                                               (const WINBOOL *)(xrc_mem + DARG(2)), (UINT)DARG(3));
+        ret_std(c, 20); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetIntArray):
+        c->eax = (u32)ct->lpVtbl->SetIntArray(ct, dev, ct_handle_in(o, DARG(1)),
+                                              (const INT *)(xrc_mem + DARG(2)), (UINT)DARG(3));
+        ret_std(c, 20); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetFloatArray):
+        c->eax = (u32)ct->lpVtbl->SetFloatArray(ct, dev, ct_handle_in(o, DARG(1)),
+                                                (const FLOAT *)(xrc_mem + DARG(2)), (UINT)DARG(3));
+        ret_std(c, 20); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetVectorArray):
+        c->eax = (u32)ct->lpVtbl->SetVectorArray(ct, dev, ct_handle_in(o, DARG(1)),
+                                                 (const D3DXVECTOR4 *)(xrc_mem + DARG(2)), (UINT)DARG(3));
+        ret_std(c, 20); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetMatrixArray):
+        c->eax = (u32)ct->lpVtbl->SetMatrixArray(ct, dev, ct_handle_in(o, DARG(1)),
+                                                 (const D3DXMATRIX *)(xrc_mem + DARG(2)), (UINT)DARG(3));
+        ret_std(c, 20); break;    case D3D_SLOT(ID3DXConstantTableVtbl, SetDefaults):
+        c->eax = (u32)ct->lpVtbl->SetDefaults(ct, dev); ret_std(c, 8); break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetValue):
+        c->eax = (u32)ct->lpVtbl->SetValue(ct, dev, ct_handle_in(o, DARG(1)),
+                                           DARG(2) ? (const void *)(xrc_mem + DARG(2)) : 0, (UINT)DARG(3));
+        ret_std(c, 20);
+        break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetBool):
+        c->eax = (u32)ct->lpVtbl->SetBool(ct, dev, ct_handle_in(o, DARG(1)), (WINBOOL)DARG(2));
+        ret_std(c, 16);
+        break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetInt):
+        c->eax = (u32)ct->lpVtbl->SetInt(ct, dev, ct_handle_in(o, DARG(1)), (INT)DARG(2));
+        ret_std(c, 16);
+        break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetFloat):
+        c->eax = (u32)ct->lpVtbl->SetFloat(ct, dev, ct_handle_in(o, DARG(1)),
+                                           *(const float *)(xrc_mem + c->esp + 4 + 8));
+        ret_std(c, 16);
+        break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetVector):
+        c->eax = (u32)ct->lpVtbl->SetVector(ct, dev, ct_handle_in(o, DARG(1)),
+                                            (const D3DXVECTOR4 *)(xrc_mem + DARG(2)));
+        ret_std(c, 16);
+        break;
+    case D3D_SLOT(ID3DXConstantTableVtbl, SetMatrix):
+        c->eax = (u32)ct->lpVtbl->SetMatrix(ct, dev, ct_handle_in(o, DARG(1)),
+                                            (const D3DXMATRIX *)(xrc_mem + DARG(2)));
+        ret_std(c, 16);
+        break;
+    default:
+        fprintf(stderr, "runtime: ID3DXConstantTable slot %u not implemented\n", slot);
+        fflush(stderr);
+        ExitProcess(6);
+    }
+}
+
 static void build_d3d_vtables(void) {
     g_vt_base_d3d9 = vtb_n;
     g_vt_d3d9 = (u32)((u8 *)galloc(D3D9_SLOT_COUNT * 4) - xrc_mem);
@@ -1522,7 +1676,9 @@ static void build_d3d_vtables(void) {
     for (unsigned i = 0; i < QUERY_SLOT_COUNT; i++)
         *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
 
-    g_vt_base_buffer = vtb_n;
+    g_vt_base_ct = vtb_n;
+    g_vt_ct = (u32)((u8 *)galloc(64 * 4) - xrc_mem);
+    for (int i = 0; i < 64; i++) *(u32 *)(xrc_mem + g_vt_ct + i * 4) = vtb_add(ct_method);    g_vt_base_buffer = vtb_n;
     g_vt_buffer = (u32)((u8 *)galloc(5 * 4) - xrc_mem);
     for (int i = 0; i < 5; i++)
         *(u32 *)(xrc_mem + g_vt_buffer + i * 4) = vtb_add(buffer_method);
@@ -1635,6 +1791,20 @@ typedef HRESULT (WINAPI *D3DXCompile_t)(const char *, UINT, const D3DXMACRO *, I
                                         ID3DXBuffer **, ID3DXBuffer **, ID3DXConstantTable **);
 static D3DXCompile_t g_d3dx_compile;
 
+static HMODULE g_d3dx;
+typedef HRESULT (WINAPI *D3DXGetCT_t)(const DWORD *, ID3DXConstantTable **);
+static void imp_D3DXGetShaderConstantTable(XCtx *c) {
+    if (!g_d3dx) g_d3dx = LoadLibraryA("d3dx9_43.dll");
+    D3DXGetCT_t fn = g_d3dx ? (D3DXGetCT_t)(void *)GetProcAddress(g_d3dx, "D3DXGetShaderConstantTable") : 0;
+    ID3DXConstantTable *ct = 0;
+    HRESULT hr = E_FAIL;
+    if (fn) hr = fn(arg_i(c, 0) ? (const DWORD *)(xrc_mem + arg_i(c, 0)) : 0, arg_i(c, 1) ? &ct : 0);
+    static unsigned n;
+    if (n++ < 4) fprintf(stderr, "runtime: D3DXGetShaderConstantTable -> %08x (%p)\n", (unsigned)hr, (void *)ct);
+    if (SUCCEEDED(hr) && arg_i(c, 1)) *(u32 *)(xrc_mem + arg_i(c, 1)) = d3d_wrap(D3DK_CT, ct, g_vt_ct);
+    c->eax = (u32)hr;
+    ret_std(c, 8);
+}
 static void imp_D3DXCompileShader(XCtx *c) {
     const char *src = arg_i(c, 0) ? (const char *)(xrc_mem + arg_i(c, 0)) : 0;
     UINT len = arg_i(c, 1);
@@ -2526,6 +2696,15 @@ static void imp_wcscmp(XCtx *c) { c->eax = (u32)wcscmp((const wchar_t *)(xrc_mem
 static void imp_wcsncmp(XCtx *c) { c->eax = (u32)wcsncmp((const wchar_t *)(xrc_mem + arg_i(c, 0)), (const wchar_t *)(xrc_mem + arg_i(c, 1)), arg_i(c, 2)); ret_cdecl(c); }
 static void imp_wcschr(XCtx *c) { const wchar_t *r = wcschr((const wchar_t *)(xrc_mem + arg_i(c, 0)), (wchar_t)arg_i(c, 1)); c->eax = r ? (u32)((const char *)r - (const char *)xrc_mem) : 0; ret_cdecl(c); }
 static void imp_strcpy_s(XCtx *c) { strcpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
+/* errno_t _strlwr_s(char *str, size_t size): lowercase in place. */
+static void imp__strlwr_s(XCtx *c) {
+    u32 p = arg_i(c, 0);
+    if (!p || !arg_i(c, 1)) { c->eax = 22; ret_cdecl(c); return; }
+    for (char *s = (char *)(xrc_mem + p); *s; s++)
+        if (*s >= 'A' && *s <= 'Z') *s += 32;
+    c->eax = 0;
+    ret_cdecl(c);
+}
 static void imp_strncpy_s(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2)), arg_i(c, 1)); c->eax = 0; ret_cdecl(c); }
 static void imp_strcat_s(XCtx *c) { strcat((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
 static void imp_memcpy_s(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 2), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
@@ -2807,6 +2986,7 @@ static const ImpEntry imp_table[] = {
     {"KERNEL32.dll!SetCriticalSectionSpinCount", imp_SetCriticalSectionSpinCount},
     {"d3d9.dll!Direct3DCreate9Ex", imp_Direct3DCreate9Ex},
     {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
+    {"d3dx9_43.dll!D3DXGetShaderConstantTable", imp_D3DXGetShaderConstantTable},
     {"d3d9.dll!D3DPERF_BeginEvent", imp_D3DPERF_BeginEvent},
     {"d3d9.dll!D3DPERF_EndEvent", imp_D3DPERF_EndEvent},
     {"d3d9.dll!D3DPERF_SetMarker", imp_D3DPERF_SetMarker},
@@ -2977,6 +3157,7 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!wcschr", imp_wcschr},
     {"MSVCR100.dll!strcpy_s", imp_strcpy_s},
     {"MSVCR100.dll!strncpy_s", imp_strncpy_s},
+    {"MSVCR100.dll!_strlwr_s", imp__strlwr_s},
     {"MSVCR100.dll!strcat_s", imp_strcat_s},
     {"MSVCR100.dll!memcpy_s", imp_memcpy_s},
     {"MSVCR100.dll!atoi", imp_atoi},
