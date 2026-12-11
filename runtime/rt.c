@@ -2135,12 +2135,25 @@ static void imp_HeapSetInformation(XCtx *c) { c->eax = 1; ret_std(c, 16); }
 static void imp_GetProcessHeap(XCtx *c) { c->eax = 0x00b00000u; ret_std(c, 0); }
 static void imp_GetCurrentProcess(XCtx *c) { c->eax = 0xffffffffu; ret_std(c, 0); }
 
+/* SYSTEM_INFO is 36 bytes in the guest and 48 on the host: a host-sized write
+ * ran 28 bytes past the caller's struct and zeroed its saved ebp and return
+ * address, which is how a CRT function came to return to 0. Fields are written
+ * at the guest offsets, and the address fields are guest addresses. */
 static void imp_GetSystemInfo(XCtx *c) {
     u8 *p = (u8 *)arg_p(c, 0);
-    memset(p, 0, 64);
-    *(u32 *)(p + 4) = 0x1000;       /* dwPageSize */
-    *(u32 *)(p + 20) = 1;           /* dwNumberOfProcessors */
-    *(u32 *)(p + 24) = 1;           /* dwProcessorType */
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    memset(p, 0, 36);
+    *(u16 *)(p + 0x00) = (u16)si.wProcessorArchitecture;
+    *(u32 *)(p + 0x04) = si.dwPageSize;
+    *(u32 *)(p + 0x08) = 0x00010000u;              /* lpMinimumApplicationAddress */
+    *(u32 *)(p + 0x0c) = 0x7ffeffffu;              /* lpMaximumApplicationAddress */
+    *(u32 *)(p + 0x10) = (u32)si.dwActiveProcessorMask;
+    *(u32 *)(p + 0x14) = si.dwNumberOfProcessors;
+    *(u32 *)(p + 0x18) = si.dwProcessorType;
+    *(u32 *)(p + 0x1c) = si.dwAllocationGranularity;
+    *(u16 *)(p + 0x20) = si.wProcessorLevel;
+    *(u16 *)(p + 0x22) = si.wProcessorRevision;
     ret_std(c, 4);
 }
 
@@ -3433,6 +3446,15 @@ void xrc_dispatch(XCtx *c, u32 t) {
 
     XFn f = translation_of(t);
     if (f) { f(c); return; }
+
+    /* An import thunk that Ghidra never promoted to a function: the bytes are
+     * `jmp dword ptr [iat]`, so the call is really a call to the import bound in
+     * that slot. */
+    if (*(u8 *)(xrc_mem + t) == 0xff && *(u8 *)(xrc_mem + t + 1) == 0x25) {
+        u32 iat = *(u32 *)(xrc_mem + t + 2);
+        u32 v = iat ? *(u32 *)(xrc_mem + iat) : 0;
+        if (v >= IMP_BASE && v < IMP_BASE + IMP_MAX * IMP_STRIDE) t = v;
+    }
 
     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
         unsigned i = (t - IMP_BASE) / IMP_STRIDE;
