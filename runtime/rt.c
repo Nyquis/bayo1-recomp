@@ -529,10 +529,7 @@ static void build_vtables(void) {
     for (unsigned i = 0; i < sizeof three / sizeof three[0]; i++)
         *(u32 *)(xrc_mem + cvt + three[i] * 4) = vtb_add(vtb_iface3);
     *(u32 *)(xrc_mem + cvt + 9 * 4) = vtb_add(vtb_iface2);
-    /* Slot 25 was in the three-argument list, but the dishwasher call site
-     * passes two: popping 12 bytes there leaked four bytes of guest stack on
-     * every call, which is what eventually returned to a data address. */
-    *(u32 *)(xrc_mem + cvt + 25 * 4) = vtb_add(vtb_iface2);
+
     u32 cobj = (u32)((u8 *)galloc(4) - xrc_mem);
     *(u32 *)(xrc_mem + cobj) = cvt;
     g_steam_client = cobj;
