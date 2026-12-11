@@ -62,6 +62,8 @@ static unsigned char imp_seen[IMP_MAX];
 static u32 imp_first[IMP_MAX];
 static u32 imp_hist[IMP_MAX];           /* call count per import, for XRC_WATCH */
 static volatile XCtx *g_main_ctx;       /* the main guest thread's context, for diagnostics */
+static u32 g_main_hist[32];             /* last dispatches on the main thread */
+static unsigned g_main_hi;
 static unsigned imp_nfirst;
 static unsigned imp_count;
 
@@ -246,23 +248,46 @@ static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
  * Real host semaphores and events: a worker that waits on one must actually
  * block, or it runs before the thread that feeds it has been set up. */
 typedef struct { u32 guest; HANDLE host; } KObj;
-static KObj g_kobj[64];
-static unsigned g_kobj_n;
+#define KOBJ_MAX 4096
+static KObj g_kobj[KOBJ_MAX];
+static unsigned g_kobj_n;                       /* high-water mark */
+static u32 g_kobj_free[KOBJ_MAX];
+static unsigned g_kobj_nfree;
 
 static u32 kobj_add(HANDLE h) {
-    if (!h || g_kobj_n >= 64) return 0;
-    g_kobj[g_kobj_n].guest = 0x00030001u + g_kobj_n;
-    g_kobj[g_kobj_n].host = h;
-    return g_kobj[g_kobj_n++].guest;
+    if (!h) return 0;
+    unsigned i;
+    if (g_kobj_nfree) i = g_kobj_free[--g_kobj_nfree];
+    else if (g_kobj_n < KOBJ_MAX) i = g_kobj_n++;
+    else { fprintf(stderr, "runtime: kernel object table full\n"); return 0; }
+    g_kobj[i].guest = 0x00030001u + i;          /* stable for the life of the slot */
+    g_kobj[i].host = h;
+    return g_kobj[i].guest;
 }
 
 static HANDLE kobj_find(u32 guest) {
     for (unsigned i = 0; i < g_kobj_n; i++)
-        if (g_kobj[i].guest == guest) return g_kobj[i].host;
+        if (g_kobj[i].guest == guest && g_kobj[i].host) return g_kobj[i].host;
+    return 0;
+}
+
+/* Closing a semaphore or event must free its slot and its host handle. The
+ * table used to stop at 64 entries and keep closed handles forever, so late
+ * in a run every create returned 0: a worker waiting on 0 gets WAIT_FAILED,
+ * leaves its loop, and the join waits for a signal that will never come. */
+static HANDLE kobj_take(u32 guest) {
+    for (unsigned i = 0; i < g_kobj_n; i++)
+        if (g_kobj[i].guest == guest && g_kobj[i].host) {
+            HANDLE h = g_kobj[i].host;
+            g_kobj[i].host = 0;
+            if (g_kobj_nfree < KOBJ_MAX) g_kobj_free[g_kobj_nfree++] = i;
+            return h;
+        }
     return 0;
 }
 static void imp_CreateSemaphoreA(XCtx *c) {
     c->eax = kobj_add(CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0));
+    if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: CreateSem(%u, %u) -> %08x\n", arg_i(c, 1), arg_i(c, 2), c->eax); }
     ret_std(c, 16);
 }
 static void imp_ReleaseSemaphore(XCtx *c) {
@@ -361,7 +386,8 @@ static void imp_WaitForSingleObject(XCtx *c) {
      * job it believes has completed. */
     if (getenv("XRC_WATCH") && ms == 0xffffffffu) {
         static unsigned n;
-        if (n++ < 64) fprintf(stderr, "runtime: WFS(%08x, INF) -> %s%s\n", gh,
+        if (n++ < 64) fprintf(stderr, "runtime: WFS(%08x, INF) from %08x (caller %08x) -> %s%s\n", gh,
+                              *(u32 *)(xrc_mem + c->esp), *(u32 *)(xrc_mem + c->esp + 4),
                               t ? "thread start " : "handle ", h ? "found" : "UNKNOWN");
     }
     c->eax = h ? (u32)WaitForSingleObject(h, ms) : 0xffffffffu;
@@ -771,6 +797,8 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
  * argument count and whether the boundary actually differs. */
 #include "d3d9_slots.h"
 
+static u32 g_dev_slot_n[DEV_SLOT_COUNT];     /* calls per device slot, XRC_WATCH */
+
 /* Forward a method whose boundary does not differ. Arguments are gathered from
  * the guest stack; any that the generator flagged as an interface pointer are
  * translated from the guest object to the host interface it wraps. */
@@ -890,6 +918,12 @@ static void query_method(XCtx *c) {
     D3DEntry *o = d3d_find(self);
     IDirect3DQuery9 *q = o ? (IDirect3DQuery9 *)o->host : 0;
     unsigned slot = g_vtb_i - g_vt_base_query;
+    static u32 qn[QUERY_SLOT_COUNT];
+    if (slot < QUERY_SLOT_COUNT) qn[slot]++;
+    if (getenv("XRC_WATCH") && slot < QUERY_SLOT_COUNT) {
+        static u32 last;
+        if (++last == 2000) for (unsigned s = 0; s < QUERY_SLOT_COUNT; s++) fprintf(stderr, "runtime: query %s x%u\n", query_names[s], qn[s]);
+    }
     if (!q) { fprintf(stderr, "runtime: IDirect3DQuery9 slot %u on no host query\n", slot); ExitProcess(6); }
 
     if (slot == D3D_SLOT(IDirect3DQuery9Vtbl, GetDevice)) {
@@ -1125,6 +1159,16 @@ static void res_method(XCtx *c) {
         if (!strcmp(nm, "UnlockRect")) { res_unlock(c, i, o, slot); return; }
         if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Lock")) { res_lock_range(c, i, o, slot); return; }
         if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Unlock")) { res_unlock_range(c, i, o, slot); return; }
+        if (i == IF_SWAP && !strcmp(nm, "Present")) {
+            static unsigned sn;
+            void **svt = *(void ***)h;
+            HRESULT hr = (HRESULT)forward(c, svt[slot], h, d3d_res[i].args[slot], d3d_res[i].in[slot], d3d_res[i].ptr[slot]);
+            if (sn < 3 || (sn % 300) == 0) fprintf(stderr, "runtime: swapchain Present #%u -> %08x\n", sn, (unsigned)hr);
+            sn++;
+            c->eax = (u32)hr;
+            ret_std(c, 4 * (1 + d3d_res[i].args[slot]));
+            return;
+        }
         /* GetSurfaceLevel returns a new interface, so the generator marks it
          * manual and it needs a wrapper of its own. */
         if (i == IF_TEX && !strcmp(nm, "GetSurfaceLevel")) {
@@ -1321,6 +1365,7 @@ static void dev_method(XCtx *c) {
     if (!o) o = d3d_any(D3DK_DEV);
     IDirect3DDevice9Ex *d = o ? (IDirect3DDevice9Ex *)o->host : 0;
     unsigned slot = g_vtb_i - g_vt_base_dev;
+    if (slot < DEV_SLOT_COUNT) g_dev_slot_n[slot]++;
     static unsigned en;
     if (dbg() && en++ < 200) fprintf(stderr, "runtime: device slot %u %s\n", slot, slot < DEV_SLOT_COUNT ? dev_names[slot] : "?");
     if (!d) { fprintf(stderr, "runtime: device slot %u on no host device\n", slot); ExitProcess(6); }
@@ -1958,7 +2003,21 @@ static void imp_Direct3DCreate9Ex(XCtx *c) {
     }
     ret_std(c, 8);
 }
-static void imp_D3DPERF_BeginEvent(XCtx *c) { g_watch = 1; static unsigned n; if (n++ < 8) fprintf(stderr, "runtime: D3DPERF block from %08x\n", *(u32 *)(xrc_mem + c->esp)); c->eax = 0; ret_std(c, 8); }
+static void imp_D3DPERF_BeginEvent(XCtx *c) {
+    g_watch = 1;
+    static unsigned n;
+    if (n++ < 12) {
+        u32 sp = c->esp + 4, np = arg_i(c, 1);
+        char name[64] = "";
+        if (np) for (int i = 0; i < 40; i++) {
+            u16 ch = *(u16 *)(xrc_mem + np + 2 * i);
+            if (!ch) break;
+            name[i] = (char)(ch < 0x80 ? ch : '?');
+        }
+        fprintf(stderr, "runtime: D3DPERF block \"%s\" from %08x\n", name, *(u32 *)(xrc_mem + sp - 4));
+    }
+    c->eax = 0; ret_std(c, 8);
+}
 static void imp_D3DPERF_EndEvent(XCtx *c) { c->eax = 0; ret_std(c, 0); }
 static void imp_D3DPERF_SetMarker(XCtx *c) { ret_std(c, 8); }
 /* COM has to be initialized for real, on the guest thread's own host thread:
@@ -2818,6 +2877,8 @@ static void imp_CloseHandle(XCtx *c) {
     if (h) { CloseHandle(h); c->eax = 1; ret_std(c, 4); return; }
     GThread *t = thread_by_handle(g);
     if (t && t->h) { CloseHandle(t->h); t->h = 0; c->eax = 1; ret_std(c, 4); return; }
+    h = kobj_take(g);
+    if (h) { CloseHandle(h); c->eax = 1; ret_std(c, 4); return; }
     c->eax = 1;
     ret_std(c, 4);
 }
@@ -3407,6 +3468,31 @@ static DWORD WINAPI watchdog(LPVOID p) {
                     c->eip, c->esp, c->eax,
                     *(u32 *)(xrc_mem + 0x5bea8b8), *(u32 *)(xrc_mem + 0x5bea8bc),
                     *(u32 *)(xrc_mem + 0x5bea8c0), *(u32 *)(xrc_mem + 0x5bea8c4));
+            {
+                unsigned shown = 0;
+                for (unsigned k = 0; k < 12; k++) {
+                    unsigned best = 0, bestn = 0;
+                    for (unsigned s = 0; s < DEV_SLOT_COUNT; s++)
+                        if (g_dev_slot_n[s] > bestn) { bestn = g_dev_slot_n[s]; best = s; }
+                    if (!bestn) break;
+                    fprintf(stderr, "runtime:   device %6u %s\n", bestn, dev_names[best]);
+                    g_dev_slot_n[best] = 0;
+                    shown++;
+                }
+                (void)shown;
+            }
+            if (g_main_hi) {
+                fprintf(stderr, "runtime:   main calls:");
+                unsigned start = g_main_hi > 12 ? g_main_hi - 12 : 0;
+                for (unsigned k = start; k < g_main_hi; k++) {
+                    u32 t = g_main_hist[k % 32];
+                    if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
+                        unsigned ix = (t - IMP_BASE) / IMP_STRIDE;
+                        fprintf(stderr, " %s", ix < imp_count ? imp_name[ix] : "?");
+                    } else fprintf(stderr, " %08x", t);
+                }
+                fprintf(stderr, "\n");
+            }
             unsigned shown = 0;
             for (u32 sp = c->esp; sp < c->esp + 0x200 && shown < 8; sp += 4) {
                 u32 v = *(u32 *)(xrc_mem + sp);
@@ -4166,6 +4252,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
         g_pending_resume = 0;
         ResumeThread(h);
     }
+    if (g_main_ctx && c == (XCtx *)g_main_ctx) g_main_hist[g_main_hi++ % 32] = t;
     {
         static int fl = -1; static u32 last_bc, last_c0;
         if (fl < 0) fl = getenv("XRC_WATCH") != 0;
