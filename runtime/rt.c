@@ -848,6 +848,8 @@ static void imp__localtime64_s(XCtx *c) {
 }
 static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
+static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d)\n", (int)arg_i(c, 0)); fflush(stderr); ExitProcess(arg_i(c, 0)); }
+
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
     u32 old = arg_i(c, 0), n = arg_i(c, 1);
@@ -990,6 +992,7 @@ static const ImpEntry imp_table[] = {
     {"steam_api.dll!SteamAPI_RestartAppIfNecessary", imp_SteamAPI_RestartAppIfNecessary},
     {"steam_api.dll!SteamInternal_CreateInterface", imp_SteamInternal_CreateInterface},
     {"MSVCR100.dll!malloc", imp_malloc},
+    {"MSVCR100.dll!exit", imp_exit},
     {"MSVCR100.dll!sprintf_s", imp_sprintf_s},
     {"MSVCR100.dll!__set_app_type", imp___set_app_type},
     {"MSVCR100.dll!__setusermatherr", imp___setusermatherr},
@@ -1066,6 +1069,18 @@ static void (*lookup_import(const char *name))(XCtx *) {
 }
 
 
+/* ---- hand-written replacements ----
+ * xrc can leave a function untranslated and let the runtime supply it. Logging
+ * is the first candidate: building the game's std::ostream needs MSVC's whole
+ * iostream object model, and nothing else in startup depends on the log. */
+static void manual_skip_log(XCtx *c) {
+    c->eip = *(u32 *)(xrc_mem + c->esp);
+    c->esp += 4;
+}
+
+static const struct { u32 addr; void (*fn)(XCtx *); const char *why; } manual_fns[] = {
+    {0x00413750u, manual_skip_log, "logging setup (std::ostream) skipped"},
+};
 static unsigned trace_n;
 static int trace_on(void) {
     static int on = -1;
@@ -1081,6 +1096,16 @@ void xrc_dispatch(XCtx *c, u32 t) {
     if (t >= VTB_BASE && t < VTB_BASE + VTB_MAX * VTB_STRIDE) {
         unsigned i = (t - VTB_BASE) / VTB_STRIDE;
         if (i < vtb_n && vtb_fn[i]) { vtb_fn[i](c); return; }
+    }
+
+    for (unsigned i = 0; i < sizeof manual_fns / sizeof manual_fns[0]; i++) {
+        if (manual_fns[i].addr == t) {
+            static u32 once;
+            if (!once || getenv("XRC_TRACE")) fprintf(stderr, "runtime: %s (%08x)\n", manual_fns[i].why, t);
+            once = 1;
+            manual_fns[i].fn(c);
+            return;
+        }
     }
 
     XFn f = translation_of(t);

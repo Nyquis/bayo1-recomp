@@ -1,0 +1,2 @@
+# address	kind	name / why
+00413750	manual	logging setup (std::ostream): supplied by the runtime
