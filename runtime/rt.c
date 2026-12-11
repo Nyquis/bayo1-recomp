@@ -52,6 +52,8 @@ static XFn translation_of(u32 a) {
 
 static char imp_name[IMP_MAX][96];
 static void (*imp_fn[IMP_MAX])(XCtx *);
+static struct { u32 idx, ret; } imp_ring[4096];
+static unsigned imp_ring_n;
 static unsigned imp_count;
 
 /* stack argument i of a cdecl/stdcall import (0-based, past the return address) */
@@ -206,7 +208,7 @@ static u32 guest_of(void *fn) {
 void __cyg_profile_func_enter(void *fn, void *caller) {
     (void)caller;
     u32 g = guest_of(fn);
-    if ((g >= 0x00490000u && g < 0x004c0000u) || (g >= 0x00c50000u && g < 0x00c60000u)) {   /* game-level code only */
+    if ((g >= 0x00430000u && g < 0x004c0000u) || (g >= 0x004d0000u && g < 0x00500000u)) {   /* game-level code only */
         g_ring[g_ring_n % RING].fn = fn;
         g_ring[g_ring_n % RING].caller = caller;
         g_ring_n++;
@@ -949,6 +951,7 @@ static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %
           if (v >= 0x00401000u && v < 0x00d9b84eu) { fprintf(stderr, "   stack %08x: %08x\n", sp, v); shown++; }
       } }
     dump_ring();
+    { unsigned st = imp_ring_n > 4096 ? imp_ring_n - 4096 : 0; fprintf(stderr, "runtime: last imports (name -> eax):\n"); for (unsigned i = st; i < imp_ring_n && i < st + 4096; i++) { unsigned k = i % 4096; fprintf(stderr, "   %s -> %08x\n", imp_name[imp_ring[k].idx], imp_ring[k].ret); } }
     fflush(stderr); ExitProcess(arg_i(c, 0)); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
@@ -1222,7 +1225,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
 
     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
         unsigned i = (t - IMP_BASE) / IMP_STRIDE;
-        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); return; }
+        if (i < imp_count && imp_fn[i]) { imp_fn[i](c); imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++; return; }
         if (i < imp_count) {
             fprintf(stderr, "runtime: import not implemented: %s (eip %08x)\n", imp_name[i], c->eip);
         } else {
