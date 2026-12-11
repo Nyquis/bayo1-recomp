@@ -166,6 +166,28 @@ static void imp_EnterCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_LeaveCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
+/* ---- the host window ----
+ * The guest asks for a window; the host needs a real HWND because that is what
+ * DXVK presents into. One window, one guest handle, message pump in between. */
+static HWND g_hwnd;
+static u32 g_guest_hwnd = 0x00010001u;
+
+static LRESULT CALLBACK host_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void ensure_window(void) {
+    if (g_hwnd) return;
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = host_wndproc;
+    wc.hInstance = GetModuleHandleW(0);
+    wc.lpszClassName = L"BayonettaRecomp";
+    RegisterClassW(&wc);
+    g_hwnd = CreateWindowExW(0, L"BayonettaRecomp", L"Bayonetta", WS_OVERLAPPEDWINDOW,
+                             0, 0, 1280, 720, 0, 0, wc.hInstance, 0);
+    if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
+}
 /* ---- USER32: enough window surface for the game to set up its renderer ----
  * A fake HWND/HDC for now. DXVK will need a real window, which is the next
  * step; until the game asks for a device, these only have to be consistent. */
@@ -255,14 +277,30 @@ static void imp_CoTaskMemFree(XCtx *c) { ret_std(c, 4); }
 static void imp_SetWindowPos(XCtx *c) { c->eax = 1; ret_std(c, 28); }
 static void imp_ShowWindow(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_UpdateWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_CreateWindowExA(XCtx *c) { c->eax = FAKE_HWND; ret_std(c, 48); }
+static void imp_CreateWindowExA(XCtx *c) { ensure_window(); c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 48); }
 static void imp_RegisterClassExA(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_GetDC(XCtx *c) { c->eax = FAKE_HDC; ret_std(c, 4); }
 static void imp_ReleaseDC(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_GetWindowLongA(XCtx *c) { c->eax = 0; ret_std(c, 8); }
 static void imp_SetWindowTextA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
-static void imp_PeekMessageA(XCtx *c) { c->eax = 0; ret_std(c, 20); }
+static void imp_PeekMessageA(XCtx *c) {
+    MSG m;
+    ensure_window();
+    if (g_hwnd && PeekMessageW(&m, g_hwnd, 0, 0, PM_REMOVE)) {
+        u32 *p = (u32 *)arg_p(c, 0);
+        p[0] = g_guest_hwnd;   /* hwnd */
+        p[1] = m.message;
+        p[2] = (u32)m.wParam;
+        p[3] = (u32)m.lParam;
+        p[4] = (u32)m.time;
+        p[5] = 0; p[6] = 0;    /* pt */
+        c->eax = 1;
+    } else {
+        c->eax = 0;
+    }
+    ret_std(c, 20);
+}
 static void imp_TranslateMessage(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_DispatchMessageA(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_PostQuitMessage(XCtx *c) { ret_std(c, 4); }
@@ -848,7 +886,7 @@ static void imp__localtime64_s(XCtx *c) {
 }
 static void imp__time64(XCtx *c) { s64 t = (s64)time(0); u32 p = arg_i(c, 0); if (p) *(s64 *)(xrc_mem + p) = t; c->eax = (u32)t; c->edx = (u32)(t >> 32); ret_cdecl(c); }
 
-static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d)\n", (int)arg_i(c, 0)); fflush(stderr); ExitProcess(arg_i(c, 0)); }
+static void imp_exit(XCtx *c) { fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp)); fflush(stderr); ExitProcess(arg_i(c, 0)); }
 
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 static void imp_realloc(XCtx *c) {
