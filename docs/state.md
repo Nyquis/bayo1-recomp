@@ -107,7 +107,7 @@ DXVK initialises fully — Vulkan device on the RTX 4090, descriptor-heap bindin
 model — and on 1.10.3 creates the presenter and a real Vulkan swap chain
 (1264x681, `VK_FORMAT_R8G8B8A8_UNORM`, 2 images) before faulting.
 
-## The current blocker: a fault inside DXVK that the control does not have
+## The current blocker: D3DX constant tables
 
 
 

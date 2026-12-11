@@ -78,6 +78,7 @@ function Get-Slots([string]$iface) {
         $inMask = 0
         $hard = $false
         $hardMask = 0
+        $ptrMask = 0
         if ($count -gt 0) {
             $parts = @(); $depth = 0; $cur = ''
             foreach ($ch in $params.ToCharArray()) {
@@ -95,9 +96,14 @@ function Get-Slots([string]$iface) {
                 if ($p -match 'HWND|D3DPRESENT_PARAMETERS|float|double|FLOAT|HMONITOR|LPCSTR|LPDI') {
                     $hard = $true; $hardMask = $hardMask -bor (1 -shl $k)
                 }
+                # a pointer that is no interface is a guest pointer: host code must
+                # see it rebased into guest memory, which does not live at address 0
+                if (($p -match '\*') -and ($p -notmatch 'IDirect3D')) {
+                    $ptrMask = $ptrMask -bor (1 -shl $k)
+                }
             }
         }
-        $slots += [pscustomobject]@{ Name = $name; Args = $count; Manual = $hard; InMask = $inMask }
+        $slots += [pscustomobject]@{ Name = $name; Args = $count; Manual = $hard; InMask = $inMask; PtrMask = $ptrMask }
         $m = $re.Match($text, $wend)
     }
     return $slots
@@ -136,6 +142,8 @@ foreach ($t in @(@{N='d3d9'; S=$d3d9}, @{N='dev'; S=$dev}, @{N='query'; S=(Get-S
     [void]$sb.AppendLine("static const unsigned char $($t.N)_manual[$n] = { $man };")
     $inm = ($t.S | ForEach-Object { $_.InMask }) -join ", "
     [void]$sb.AppendLine("static const unsigned short $($t.N)_in[$n] = { $inm };")
+    $ptrm = ($t.S | ForEach-Object { $_.PtrMask }) -join ", "
+    [void]$sb.AppendLine("static const unsigned short $($t.N)_ptr[$n] = { $ptrm };")
     [void]$sb.AppendLine("/* names, for the slots the runtime still reports */")
     [void]$sb.AppendLine("static const char *const $($t.N)_names[$n] = {")
     foreach ($s in $t.S) { [void]$sb.AppendLine("    `"$($s.Name)`",") }
@@ -156,11 +164,12 @@ foreach ($f in $ifaces) {
     [void]$sb.AppendLine("static const unsigned char $($p)_args[$n] = { $(($slots | ForEach-Object { $_.Args }) -join ', ') };")
     [void]$sb.AppendLine("static const unsigned char $($p)_manual[$n] = { $(($slots | ForEach-Object { if ($_.Manual) { 1 } else { 0 } }) -join ', ') };")
     [void]$sb.AppendLine("static const unsigned short $($p)_in[$n] = { $(($slots | ForEach-Object { $_.InMask }) -join ", ") };")
+    [void]$sb.AppendLine("static const unsigned short $($p)_ptr[$n] = { $(($slots | ForEach-Object { $_.PtrMask }) -join ", ") };")
     [void]$sb.AppendLine("static const char *const $($p)_names[$n] = { $(($slots | ForEach-Object { '"' + $_.Name + '"' }) -join ', ') };")
     [void]$sb.AppendLine('')
-    $entries += "$($p)_args, $($p)_manual, $($p)_in, $($p)_names, $n, `"$($f.C)`""
+    $entries += "$($p)_args, $($p)_manual, $($p)_in, $($p)_ptr, $($p)_names, $n, `"$($f.C)`""
 }
-[void]$sb.AppendLine('static const struct { const unsigned char *args, *manual; const unsigned short *in; const char *const *names; unsigned count; const char *iface; } d3d_res[] = {')
+[void]$sb.AppendLine('static const struct { const unsigned char *args, *manual; const unsigned short *in, *ptr; const char *const *names; unsigned count; const char *iface; } d3d_res[] = {')
 foreach ($e in $entries) { [void]$sb.AppendLine("    { $e },") }
 [void]$sb.AppendLine('};')
 [void]$sb.AppendLine('#define D3D_RES_COUNT (sizeof d3d_res / sizeof d3d_res[0])')

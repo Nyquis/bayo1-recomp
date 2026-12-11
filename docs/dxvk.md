@@ -186,3 +186,37 @@ rejection is the same `D3DERR_INVALIDCALL` constant as the faulting
 instruction), and DXVK's manual says which `D3DPRESENT_PARAMETERS` fields are
 ignored when the matching flag is off. Read the log diff and the documentation
 before bisecting.
+
+## Solved: the fault was ours, twice
+
+Both failures were in this runtime's 32/64 boundary, and both were pointer-size
+mistakes in the same helper.
+
+1. **`fwd_call` took its arguments as `u32`.** Every host interface pointer we
+   translated for DXVK was truncated to 32 bits — the `rsi = 0xE37F98B0`-style
+   value behind the null dereferences. The standalone control never saw it
+   because it calls the vtable directly in C with correct types.
+2. **`forward` passed guest pointers raw.** Guest memory lives at `xrc_mem`
+   (0x7FFF0000), so a guest stack address such as `0x00EFFDB0` is not a valid
+   host pointer at all. The first interface method with a `RECT*` or `DWORD*`
+   argument faulted on it; that is the fault that moved to `d3d9.dll+0x436a36`
+   touching `0x00EFFDB0`.
+
+And a smaller one: `GetAdapterIdentifier` copied the 1104-byte host struct into
+the 1100-byte guest struct; it now copies the guest size.
+
+`tools/gen-d3d-slots.ps1` now classifies every parameter — scalar, interface
+(translate to the host object) or guest pointer (rebase into guest memory) — so
+the answer comes from the header rather than from a comment. With that in place
+DXVK creates the device in-process, the game compiles its `vs_3_0` shader (344
+bytes) and asks for the shader's constant table.
+
+The rule worth keeping: every value crossing the boundary needs an explicit
+answer to "32-bit, host pointer, or interface", and that answer belongs in the
+generated table.
+
+## Next
+
+`D3DXGetShaderConstantTable`, then the rest of the D3DX surface the game uses
+(`D3DXCreateTextureFromFileInMemoryEx`, the matrix helpers). Ordinary forwarding
+work now, with the boundary rules established.

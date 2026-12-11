@@ -708,23 +708,21 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
 /* Forward a method whose boundary does not differ. Arguments are gathered from
  * the guest stack; any that the generator flagged as an interface pointer are
  * translated from the guest object to the host interface it wraps. */
-static u32 fwd_call(void *fn, void *self, const u32 *a, unsigned n) {
+static u32 fwd_call(void *fn, void *self, const uintptr_t *a, unsigned n) {
     switch (n) {
     case 0: return ((u32 (*)(void *))fn)(self);
-    case 1: return ((u32 (*)(void *, u32))fn)(self, a[0]);
-    case 2: return ((u32 (*)(void *, u32, u32))fn)(self, a[0], a[1]);
-    case 3: return ((u32 (*)(void *, u32, u32, u32))fn)(self, a[0], a[1], a[2]);
-    case 4: return ((u32 (*)(void *, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3]);
-    case 5: return ((u32 (*)(void *, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4]);
-    case 6: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5]);
-    case 7: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
-    case 8: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-    case 9: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
-    case 10: return ((u32 (*)(void *, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+    case 1: return ((u32 (*)(void *, uintptr_t))fn)(self, a[0]);
+    case 2: return ((u32 (*)(void *, uintptr_t, uintptr_t))fn)(self, a[0], a[1]);
+    case 3: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2]);
+    case 4: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3]);
+    case 5: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3], a[4]);
+    case 6: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case 8: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    case 9: return ((u32 (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(self, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
     default: return 0x80004005u; /* E_FAIL: beyond the gathered arguments, reported by the caller */
     }
 }
-
 static void *d3d_host_of(u32 g) {
     if (!g) return 0;
     D3DEntry *e = d3d_find(g);
@@ -734,13 +732,21 @@ static void *d3d_host_of(u32 g) {
     return 0;
 }
 
-static u32 forward(XCtx *c, void *fn, void *self, unsigned n, unsigned short mask) {
-    u32 a[16];
+/* A forwarded argument is pointer-sized: a guest pointer is 32-bit, but a host
+ * interface pointer is 64-bit, and squeezing one into a u32 here is exactly the
+ * truncation that made DXVK dereference half a pointer. */
+/* A forwarded argument is pointer-sized and needs one of three treatments:
+ * a scalar is passed as it is, an interface is translated to the host pointer it
+ * wraps, and every other pointer is a guest pointer that must be rebased into
+ * guest memory - which lives at xrc_mem, not at address 0. */
+static u32 forward(XCtx *c, void *fn, void *self, unsigned n, unsigned short in, unsigned short ptr) {
+    uintptr_t a[16];
     if (n > 16) n = 16;
     for (unsigned k = 0; k < n; k++) {
-        u32 v = arg_i(c, 1 + k);
-        if ((mask >> k) & 1) v = (u32)(ULONG_PTR)d3d_host_of(v);
-        a[k] = v;
+        u32 g = arg_i(c, 1 + k);
+        if ((in >> k) & 1) a[k] = (uintptr_t)d3d_host_of(g);
+        else if ((ptr >> k) & 1) a[k] = g ? (uintptr_t)(xrc_mem + g) : 0;
+        else a[k] = (uintptr_t)g;
     }
     return fwd_call(fn, self, a, n);
 }
@@ -829,7 +835,7 @@ static void query_method(XCtx *c) {
     }
     if (slot < QUERY_SLOT_COUNT && !query_manual[slot]) {
         void **vt = *(void ***)q;
-        c->eax = forward(c, vt[slot], q, query_args[slot], query_in[slot]);
+        c->eax = forward(c, vt[slot], q, query_args[slot], query_in[slot], query_ptr[slot]);
         ret_std(c, 4 * (1 + query_args[slot]));
         return;
     }
@@ -1065,7 +1071,7 @@ static void res_method(XCtx *c) {
     }
     if (slot < d3d_res[i].count && !d3d_res[i].manual[slot]) {
         void **vt = *(void ***)h;
-        c->eax = forward(c, vt[slot], h, d3d_res[i].args[slot], d3d_res[i].in[slot]);
+        c->eax = forward(c, vt[slot], h, d3d_res[i].args[slot], d3d_res[i].in[slot], d3d_res[i].ptr[slot]);
         ret_std(c, 4 * (1 + d3d_res[i].args[slot]));
         return;
     }
@@ -1108,7 +1114,10 @@ static void d3d9_method(XCtx *c) {
         D3DADAPTER_IDENTIFIER9 id;
         memset(&id, 0, sizeof id);
         hr = h->lpVtbl->GetAdapterIdentifier(h, (UINT)DARG(0), (DWORD)DARG(1), &id);
-        if (SUCCEEDED(hr) && DARG(2)) memcpy(xrc_mem + DARG(2), &id, sizeof id);
+        /* The host struct is 1104 bytes and the guest's is 1100 (measured, see
+         * docs/d3d-boundary.md); copying sizeof here wrote four bytes past the
+         * caller's buffer. */
+        if (SUCCEEDED(hr) && DARG(2)) memcpy(xrc_mem + DARG(2), &id, 1100u);
         c->eax = (u32)hr; ret_std(c, 16);
         break;
     }
@@ -1219,7 +1228,7 @@ static void d3d9_method(XCtx *c) {
     default:
         if (slot < D3D9_SLOT_COUNT && !d3d9_manual[slot]) {
             void **vt = *(void ***)h;
-            c->eax = forward(c, vt[slot], h, d3d9_args[slot], d3d9_in[slot]);
+            c->eax = forward(c, vt[slot], h, d3d9_args[slot], d3d9_in[slot], d3d9_ptr[slot]);
             ret_std(c, 4 * (1 + d3d9_args[slot]));
             break;
         }
@@ -1486,7 +1495,7 @@ static void dev_method(XCtx *c) {
     default:
         if (slot < DEV_SLOT_COUNT && !dev_manual[slot]) {
             void **vt = *(void ***)d;
-            c->eax = forward(c, vt[slot], d, dev_args[slot], dev_in[slot]);
+            c->eax = forward(c, vt[slot], d, dev_args[slot], dev_in[slot], dev_ptr[slot]);
             ret_std(c, 4 * (1 + dev_args[slot]));
             break;
         }
