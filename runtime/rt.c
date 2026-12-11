@@ -199,8 +199,27 @@ static void imp_GetThreadPriority(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_CloseHandle(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 static void imp_GetExitCodeThread(XCtx *c) { u32 p = arg_i(c, 1); if (p) *(u32 *)(xrc_mem + p) = 0; c->eax = 1; ret_std(c, 8); }
 static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_CreateSemaphoreA(XCtx *c) { c->eax = 0x00030001u; ret_std(c, 16); }
-static void imp_ReleaseSemaphore(XCtx *c) { c->eax = 1; ret_std(c, 12); }
+/* ---- guest kernel objects ----
+ * Real host semaphores and events: a worker that waits on one must actually
+ * block, or it runs before the thread that feeds it has been set up. */
+typedef struct { u32 guest; HANDLE host; } KObj;
+static KObj g_kobj[64];
+static unsigned g_kobj_n;
+
+static u32 kobj_add(HANDLE h) {
+    if (!h || g_kobj_n >= 64) return 0;
+    g_kobj[g_kobj_n].guest = 0x00030001u + g_kobj_n;
+    g_kobj[g_kobj_n].host = h;
+    return g_kobj[g_kobj_n++].guest;
+}
+
+static HANDLE kobj_find(u32 guest) {
+    for (unsigned i = 0; i < g_kobj_n; i++)
+        if (g_kobj[i].guest == guest) return g_kobj[i].host;
+    return 0;
+}
+static void imp_CreateSemaphoreA(XCtx *c) { c->eax = kobj_add(CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0)); ret_std(c, 16); }
+static void imp_ReleaseSemaphore(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1; ret_std(c, 12); }
 /* ---- guest threads ----
  * Each guest thread gets a host thread, its own XCtx, its own guest stack and
  * its own TEB. Guest memory is one shared block, so no marshalling is needed
@@ -241,10 +260,10 @@ static GThread *thread_by_handle(u32 h) {
         if (g_threads[i].handle == h) return &g_threads[i];
     return 0;
 }
-static void imp_WaitForSingleObject(XCtx *c) { GThread *t = thread_by_handle(arg_i(c, 0)); if (t && t->h) WaitForSingleObject(t->h, arg_i(c, 1)); c->eax = 0; ret_std(c, 8); }
-static void imp_CreateEventA(XCtx *c) { c->eax = 0x00030002u; ret_std(c, 16); }
-static void imp_SetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_ResetEvent(XCtx *c) { c->eax = 1; ret_std(c, 4); }
+static void imp_WaitForSingleObject(XCtx *c) { u32 gh = arg_i(c, 0), ms = arg_i(c, 1); GThread *t = thread_by_handle(gh); HANDLE h = t ? t->h : kobj_find(gh); if (h) WaitForSingleObject(h, ms); c->eax = 0; ret_std(c, 8); }
+static void imp_CreateEventA(XCtx *c) { c->eax = kobj_add(CreateEventA(0, arg_i(c, 1), arg_i(c, 2), 0)); ret_std(c, 16); }
+static void imp_SetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) SetEvent(h); c->eax = 1; ret_std(c, 4); }
+static void imp_ResetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) ResetEvent(h); c->eax = 1; ret_std(c, 4); }
 static void imp_WaitForMultipleObjects(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_timeBeginPeriod(XCtx *c) { timeBeginPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
 static void imp_timeEndPeriod(XCtx *c) { timeEndPeriod(arg_i(c, 0)); c->eax = 0; ret_std(c, 4); }
@@ -995,7 +1014,7 @@ static void imp__beginthreadex(XCtx *c) {
     t->handle = 0x00040001u + g_thread_count;
     t->h = CreateThread(0, 0, host_thread, t, 0, 0);
     g_thread_count++;
-    fprintf(stderr, "runtime: thread %08x started at %08x\n", t->handle, start);
+    fprintf(stderr, "runtime: thread %08x started at %08x, block %08x -> fn %08x arg %08x\n", t->handle, start, t->arg,*(u32 *)(xrc_mem + t->arg + 8),*(u32 *)(xrc_mem + t->arg + 0xc));
     c->eax = t->handle;
     ret_cdecl(c);
 }
