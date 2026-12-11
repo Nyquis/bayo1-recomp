@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <time.h>
 #include <d3d9.h>
+#include <d3dx9.h>
 
 #include "xrc_rt.h"
 
@@ -555,11 +556,18 @@ static int g_watch;
  * index is never a number written from memory. */
 #define D3D_SLOT(vt, m) (offsetof(vt, m) / sizeof(void (*)(void)))
 
-typedef struct { u32 guest, kind, refs; void *host; } D3DEntry;
+typedef struct { u32 guest, kind, refs, extra; void *host; } D3DEntry;
 enum { D3DK_D3D9 = 1, D3DK_DEV = 2, D3DK_QUERY = 3 };
 
-static D3DEntry g_d3d[64];
+/* One table for every wrapped interface. Entries are recycled when a guest
+ * object is released: the game streams resources, so a fixed table with no
+ * reuse lasts seconds. */
+#define D3D_MAX 4096
+static void d3d_release(D3DEntry *o);
+static D3DEntry g_d3d[D3D_MAX];
 static unsigned g_d3d_n;
+static u32 g_d3d_free[D3D_MAX];
+static unsigned g_d3d_nfree;
 static HMODULE g_d3d9_mod;
 static IDirect3D9Ex *g_d3d9;
 static u32 g_vt_d3d9, g_vt_device, g_vt_query;
@@ -584,14 +592,42 @@ static u32 d3d_wrap(u32 kind, void *host, u32 vtable) {
     u32 g = (u32)((u8 *)galloc(0x40) - xrc_mem);
     memset(xrc_mem + g, 0, 0x40);
     *(u32 *)(xrc_mem + g) = vtable;
-    if (g_d3d_n < 64) {
-        g_d3d[g_d3d_n].guest = g;
-        g_d3d[g_d3d_n].kind = kind;
-        g_d3d[g_d3d_n].host = host;
-        g_d3d[g_d3d_n].refs = 1;
-        g_d3d_n++;
-    }
+    unsigned i;
+    if (g_d3d_nfree) i = g_d3d_free[--g_d3d_nfree];
+    else if (g_d3d_n < D3D_MAX) i = g_d3d_n++;
+    else { fprintf(stderr, "runtime: D3D object table full\n"); ExitProcess(6); }
+    g_d3d[i].guest = g;
+    g_d3d[i].kind = kind;
+    g_d3d[i].host = host;
+    g_d3d[i].refs = 1;
+    g_d3d[i].extra = 0;
     return g;
+}
+
+/* Reference counting has to match the host object: an AddRef on the guest
+ * object that did not AddRef the host would let the first Release destroy an
+ * interface the game still holds. */
+static void d3d_addref(D3DEntry *o) {
+    if (!o || !o->kind) return;
+    o->refs++;
+    if (o->host) {
+        void **vt = *(void ***)o->host;
+        if (vt && vt[1]) ((u32 (*)(void *))vt[1])(o->host);
+    }
+}
+
+/* Releasing a guest object releases what it wrapped and recycles the slot. */
+static void d3d_release(D3DEntry *o) {
+    if (!o || !o->kind) return;
+    if (--o->refs) return;
+    if (o->host) {
+        void **vt = *(void ***)o->host;
+        if (vt && vt[2]) ((u32 (*)(void *))vt[2])(o->host);
+    }
+    o->host = 0;
+    o->kind = 0;
+    o->guest = 0;
+    if (g_d3d_nfree < D3D_MAX) g_d3d_free[g_d3d_nfree++] = (u32)(o - g_d3d);
 }
 
 /* A guest window handle is only ever the one window the runtime made. */
@@ -684,6 +720,68 @@ static u32 forward(XCtx *c, void *fn, void *self, unsigned n, unsigned short mas
 static u32 g_res_vt[16];
 static unsigned g_res_base[16];
 
+/* Which resource interface a slot created; the order matches the generated
+ * table in work/gen/d3d9_slots.h. */
+enum { IF_VDECL, IF_TEX, IF_CUBE, IF_VOLTEX, IF_VOL, IF_SURF, IF_VB, IF_IB, IF_VS, IF_PS, IF_SB, IF_SWAP };
+#define D3DK_RES0 4u
+#define D3DK_RES(k) (D3DK_RES0 + (k))
+
+/* An interface handed back by the host becomes a guest object with that
+ * interface's vtable; the host pointer stays in the object table. */
+#define WRAP_OUT(pp, obj, k) do { if (pp) *(u32 *)(xrc_mem + (pp)) = (obj) ? d3d_wrap(D3DK_RES(k), (obj), g_res_vt[k]) : 0; } while (0)
+
+
+/* ---- D3DX buffers ----
+ * D3DX returns its compiled shader inside an ID3DXBuffer, whose whole purpose is
+ * GetBufferPointer: a host allocation that the guest will read as a 32-bit
+ * pointer. The blob is copied into guest memory once, on first ask. */
+#define D3DK_BUF 32u
+static u32 g_vt_buffer;
+static unsigned g_vt_base_buffer;
+static const GUID k_iid_buffer = {0x8ba5fb08, 0x5195, 0x40e2, {0xac,0x58,0x0d,0x98,0x9c,0x3a,0x01,0x02}};
+
+static void buffer_method(XCtx *c) {
+    u32 self = arg_i(c, 0);
+    D3DEntry *o = d3d_find(self);
+    ID3DXBuffer *b = o ? (ID3DXBuffer *)o->host : 0;
+    unsigned slot = g_vtb_i - g_vt_base_buffer;
+    if (!b) { fprintf(stderr, "runtime: ID3DXBuffer slot %u on no host buffer\n", slot); ExitProcess(6); }
+
+    switch (slot) {
+    case 0: { /* QueryInterface */
+        const GUID *riid = (const GUID *)(xrc_mem + DARG(0));
+        u32 ppv = DARG(1);
+        if (riid && ppv && guid_eq(riid, &k_iid_buffer)) {
+            *(u32 *)(xrc_mem + ppv) = o->guest;
+            d3d_addref(o);
+            c->eax = 0;
+        } else c->eax = 0x80004002u;
+        ret_std(c, 12);
+        break;
+    }
+    case 1: d3d_addref(o); c->eax = o->refs; ret_std(c, 4); break;
+    case 2: { u32 r = o->refs - 1; d3d_release(o); c->eax = r; } ret_std(c, 4); break;
+    case 3: { /* GetBufferPointer: the host blob, copied into guest memory once */
+        if (!o->extra) {
+            u32 n = b->lpVtbl->GetBufferSize(b);
+            if (n) {
+                u32 g = (u32)((u8 *)galloc(n) - xrc_mem);
+                memcpy(xrc_mem + g, b->lpVtbl->GetBufferPointer(b), n);
+                o->extra = g;
+            }
+        }
+        c->eax = o->extra;
+        ret_std(c, 4);
+        break;
+    }
+    case 4: c->eax = b->lpVtbl->GetBufferSize(b); ret_std(c, 4); break;
+    default:
+        fprintf(stderr, "runtime: ID3DXBuffer slot %u not implemented\n", slot);
+        fflush(stderr);
+        ExitProcess(6);
+    }
+}
+
 static void query_method(XCtx *c) {
     u32 self = arg_i(c, 0);
     D3DEntry *o = d3d_find(self);
@@ -710,6 +808,198 @@ static void query_method(XCtx *c) {
     ExitProcess(6);
 }
 
+/* ---- lock staging ----
+ * D3D hands back a host pointer in D3DLOCKED_RECT.pBits (or through **ppbData),
+ * and the guest's pointers are 32-bit, so that value is useless to it - the
+ * guest struct is half the size of the host's. Every lock therefore goes through
+ * a guest-side staging buffer with the host's own pitch, copied back at Unlock,
+ * and copied in first when the caller expects the existing contents.
+ *
+ * The pool keeps one free list per power-of-two size, because dynamic vertex and
+ * index buffers are locked every frame and the bump allocator never frees. */
+#define STAGE_BUCKETS 26
+static u32 g_stage[STAGE_BUCKETS];
+
+static u32 stage_alloc(u32 n) {
+    unsigned b = 0;
+    while (b + 1 < STAGE_BUCKETS && (1u << b) < n) b++;
+    u32 g = g_stage[b];
+    if (g) { g_stage[b] = *(u32 *)(xrc_mem + g); return g + 16; }
+    u32 blk = (u32)((u8 *)galloc((1u << b) + 16) - xrc_mem);
+    *(u32 *)(xrc_mem + blk) = b;
+    return blk + 16;
+}
+
+static void stage_free(u32 p) {
+    if (!p) return;
+    u32 blk = p - 16;
+    unsigned b = *(u32 *)(xrc_mem + blk);
+    if (b >= STAGE_BUCKETS) return;
+    *(u32 *)(xrc_mem + blk) = g_stage[b];
+    g_stage[b] = blk;
+}
+
+typedef struct { u32 res, key, guest; void *host; u32 bytes; int copy_out; } LockEntry;
+static LockEntry g_locks[64];
+
+static LockEntry *lock_alloc(u32 res, u32 key, u32 bytes, void *host, int copy_out) {
+    if (bytes >= (64u << 20)) {
+        static unsigned n;
+        if (n++ < 4) fprintf(stderr, "runtime: lock of %u bytes refused\n", bytes);
+        return 0;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (!g_locks[i].res) {
+            LockEntry *e = &g_locks[i];
+            e->res = res; e->key = key; e->bytes = bytes; e->host = host; e->copy_out = copy_out;
+            e->guest = stage_alloc(bytes ? bytes : 16);
+            return e;
+        }
+    }
+    return 0;
+}
+
+static LockEntry *lock_find(u32 res, u32 key) {
+    for (int i = 0; i < 64; i++)
+        if (g_locks[i].res == res && g_locks[i].key == key) return &g_locks[i];
+    return 0;
+}
+
+static void lock_done(LockEntry *e) {
+    stage_free(e->guest);
+    memset(e, 0, sizeof *e);
+}
+
+/* A DXT level's pitch counts 4-row blocks, so the byte count uses a quarter of
+ * the rows; anything else is plain. */
+static int d3d_is_dxt(D3DFORMAT f) {
+    return f == D3DFMT_DXT1 || f == D3DFMT_DXT2 || f == D3DFMT_DXT3 || f == D3DFMT_DXT4 || f == D3DFMT_DXT5;
+}
+
+static u32 d3d_lock_bytes(int pitch, int rows, D3DFORMAT fmt) {
+    if (pitch < 0) pitch = -pitch;
+    if (d3d_is_dxt(fmt)) rows = (rows + 3) / 4;
+    return (u32)pitch * (u32)(rows > 0 ? rows : 0);
+}
+
+/* Texture::LockRect and Surface::LockRect have the same shape, one with a
+ * level in front. */
+static void res_lock_rect(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) {
+    int is_tex = (iface == IF_TEX);
+    u32 level = is_tex ? DARG(0) : 0;
+    u32 rect = is_tex ? DARG(1) : DARG(0);
+    u32 out = is_tex ? DARG(2) : DARG(1);
+    u32 flags = is_tex ? DARG(3) : DARG(2);
+
+    D3DSURFACE_DESC d;
+    memset(&d, 0, sizeof d);
+    D3DLOCKED_RECT lr;
+    memset(&lr, 0, sizeof lr);
+
+    HRESULT hr;
+    if (is_tex) {
+        IDirect3DTexture9 *t = (IDirect3DTexture9 *)o->host;
+        t->lpVtbl->GetLevelDesc(t, level, &d);
+        hr = t->lpVtbl->LockRect(t, level, &lr, rect ? (const RECT *)(xrc_mem + rect) : 0, (DWORD)flags);
+    } else {
+        IDirect3DSurface9 *s = (IDirect3DSurface9 *)o->host;
+        s->lpVtbl->GetDesc(s, &d);
+        hr = s->lpVtbl->LockRect(s, &lr, rect ? (const RECT *)(xrc_mem + rect) : 0, (DWORD)flags);
+    }
+    if (FAILED(hr)) { c->eax = (u32)hr; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; }
+
+    int rows = d.Height;
+    if (rect) {
+        const RECT *r = (const RECT *)(xrc_mem + rect);
+        rows = r->bottom - r->top;
+    }
+    u32 bytes = d3d_lock_bytes(lr.Pitch, rows, d.Format);
+
+    EnterCriticalSection(&g_cs_lock);
+    LockEntry *e = lock_alloc(o->guest, level, bytes, lr.pBits,
+                              !(flags & D3DLOCK_READONLY));
+    if (e && !(flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) && lr.pBits)
+        memcpy(xrc_mem + e->guest, lr.pBits, bytes);
+    LeaveCriticalSection(&g_cs_lock);
+    if (!e) { c->eax = 0x887600e1u; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; } /* D3DERR_OUTOFVIDEOMEMORY */
+
+    static unsigned ln; if (dbg() && ln++ < 12) fprintf(stderr, "runtime: LockRect %s level %u pitch %d rows %d -> %u bytes\n", d3d_res[iface].iface, level, lr.Pitch, rows, bytes);
+    if (out) {
+        *(s32 *)(xrc_mem + out) = lr.Pitch;
+        *(u32 *)(xrc_mem + out + 4) = e->guest;
+    }
+    c->eax = 0;
+    ret_std(c, 4 * (1 + d3d_res[iface].args[slot]));
+}
+
+static void res_unlock(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) {
+    u32 level = (iface == IF_TEX) ? DARG(0) : 0;
+    EnterCriticalSection(&g_cs_lock);
+    LockEntry *e = lock_find(o->guest, level);
+    if (e && e->copy_out && e->host) memcpy(e->host, xrc_mem + e->guest, e->bytes);
+    if (e) lock_done(e);
+    LeaveCriticalSection(&g_cs_lock);
+
+    HRESULT hr = 0;
+    if (iface == IF_TEX) hr = ((IDirect3DTexture9 *)o->host)->lpVtbl->UnlockRect((IDirect3DTexture9 *)o->host, level);
+    else if (iface == IF_SURF) hr = ((IDirect3DSurface9 *)o->host)->lpVtbl->UnlockRect((IDirect3DSurface9 *)o->host);
+    c->eax = (u32)hr;
+    ret_std(c, 4 * (1 + d3d_res[iface].args[slot]));
+}
+
+/* Vertex and index buffers lock a byte range and hand back a bare pointer. */
+static void res_lock_range(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) {
+    u32 offset = DARG(0), size = DARG(1), ppb = DARG(2), flags = DARG(3);
+    void *host = 0;
+    HRESULT hr;
+    u32 total = 0;
+
+    if (iface == IF_VB) {
+        IDirect3DVertexBuffer9 *b = (IDirect3DVertexBuffer9 *)o->host;
+        D3DVERTEXBUFFER_DESC d;
+        memset(&d, 0, sizeof d);
+        b->lpVtbl->GetDesc(b, &d);
+        total = d.Size;
+        hr = b->lpVtbl->Lock(b, offset, size, &host, (DWORD)flags);
+    } else {
+        IDirect3DIndexBuffer9 *b = (IDirect3DIndexBuffer9 *)o->host;
+        D3DINDEXBUFFER_DESC d;
+        memset(&d, 0, sizeof d);
+        b->lpVtbl->GetDesc(b, &d);
+        total = d.Size;
+        hr = b->lpVtbl->Lock(b, offset, size, &host, (DWORD)flags);
+    }
+    if (FAILED(hr)) { c->eax = (u32)hr; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; }
+
+    u32 bytes = size ? size : (total > offset ? total - offset : 0);
+    EnterCriticalSection(&g_cs_lock);
+    LockEntry *e = lock_alloc(o->guest, offset, bytes, host, !(flags & D3DLOCK_READONLY));
+    if (e && !(flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) && host)
+        memcpy(xrc_mem + e->guest, host, bytes);
+    LeaveCriticalSection(&g_cs_lock);
+    if (!e) { c->eax = 0x887600e1u; ret_std(c, 4 * (1 + d3d_res[iface].args[slot])); return; }
+
+    static unsigned bn; if (dbg() && bn++ < 12) fprintf(stderr, "runtime: Lock %s offset %u size %u -> %u bytes\n", d3d_res[iface].iface, offset, size, bytes);
+    if (ppb) *(u32 *)(xrc_mem + ppb) = e->guest;
+    c->eax = 0;
+    ret_std(c, 4 * (1 + d3d_res[iface].args[slot]));
+}
+
+static void res_unlock_range(XCtx *c, unsigned iface, D3DEntry *o, unsigned slot) {
+    u32 offset = DARG(0);
+    EnterCriticalSection(&g_cs_lock);
+    LockEntry *e = lock_find(o->guest, offset);
+    if (e && e->copy_out && e->host) memcpy(e->host, xrc_mem + e->guest, e->bytes);
+    if (e) lock_done(e);
+    LeaveCriticalSection(&g_cs_lock);
+
+    HRESULT hr = 0;
+    if (iface == IF_VB) hr = ((IDirect3DVertexBuffer9 *)o->host)->lpVtbl->Unlock((IDirect3DVertexBuffer9 *)o->host);
+    else hr = ((IDirect3DIndexBuffer9 *)o->host)->lpVtbl->Unlock((IDirect3DIndexBuffer9 *)o->host);
+    c->eax = (u32)hr;
+    ret_std(c, 4 * (1 + d3d_res[iface].args[slot]));
+}
+
 static void res_method(XCtx *c) {
     unsigned i = 0;
     for (; i < D3D_RES_COUNT; i++)
@@ -726,6 +1016,13 @@ static void res_method(XCtx *c) {
     }
     void *h = o->host;
 
+    if (slot < d3d_res[i].count) {
+        const char *nm = d3d_res[i].names[slot];
+        if (!strcmp(nm, "LockRect")) { res_lock_rect(c, i, o, slot); return; }
+        if (!strcmp(nm, "UnlockRect")) { res_unlock(c, i, o, slot); return; }
+        if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Lock")) { res_lock_range(c, i, o, slot); return; }
+        if ((i == IF_VB || i == IF_IB) && !strcmp(nm, "Unlock")) { res_unlock_range(c, i, o, slot); return; }
+    }
     /* GetDevice is the one slot every one of these interfaces shares, and it
      * hands the device back through a pointer-to-pointer. */
     if (slot < d3d_res[i].count && strcmp(d3d_res[i].names[slot], "GetDevice") == 0) {
@@ -755,7 +1052,7 @@ static void d3d9_method(XCtx *c) {
     HRESULT hr = D3D_OK;
     unsigned slot = g_vtb_i - g_vt_base_d3d9;
     static unsigned dn;
-    if (dbg() && dn++ < 40) fprintf(stderr, "runtime: IDirect3D9Ex slot %u (self %08x)\n", slot, self);
+    if (dbg() && dn++ < 40) fprintf(stderr, "runtime: IDirect3D9Ex slot %u %s\n", slot, slot < D3D9_SLOT_COUNT ? d3d9_names[slot] : "?");
     if (!h) { fprintf(stderr, "runtime: IDirect3D9Ex slot %u on no host object\n", slot); ExitProcess(6); }
 
     switch (slot) {
@@ -764,14 +1061,14 @@ static void d3d9_method(XCtx *c) {
         u32 ppv = DARG(1);
         if (guid_eq(riid, &k_iid_d3d9) || guid_eq(riid, &k_iid_d3d9ex)) {
             if (ppv) *(u32 *)(xrc_mem + ppv) = o->guest;
-            o->refs++;
+            d3d_addref(o);
             hr = S_OK;
         } else hr = E_NOINTERFACE;
         c->eax = (u32)hr; ret_std(c, 12);
         break;
     }
     case D3D_SLOT(IDirect3D9ExVtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
-    case D3D_SLOT(IDirect3D9ExVtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3D9ExVtbl, Release): d3d_release(o); c->eax = o->refs; ret_std(c, 4); break;
 
     case D3D_SLOT(IDirect3D9ExVtbl, GetAdapterCount):
         c->eax = (u32)h->lpVtbl->GetAdapterCount(h); ret_std(c, 4); break;
@@ -896,16 +1193,6 @@ static void d3d9_method(XCtx *c) {
     }
 }
 
-/* Which resource interface a slot created; the order matches the generated
- * table in work/gen/d3d9_slots.h. */
-enum { IF_VDECL, IF_TEX, IF_CUBE, IF_VOLTEX, IF_VOL, IF_SURF, IF_VB, IF_IB, IF_VS, IF_PS, IF_SB, IF_SWAP };
-#define D3DK_RES0 4u
-#define D3DK_RES(k) (D3DK_RES0 + (k))
-
-/* An interface handed back by the host becomes a guest object with that
- * interface's vtable; the host pointer stays in the object table. */
-#define WRAP_OUT(pp, obj, k) do { if (pp) *(u32 *)(xrc_mem + (pp)) = (obj) ? d3d_wrap(D3DK_RES(k), (obj), g_res_vt[k]) : 0; } while (0)
-
 static void dev_method(XCtx *c) {
     u32 self = arg_i(c, 0);
     D3DEntry *o = d3d_find(self);
@@ -913,7 +1200,7 @@ static void dev_method(XCtx *c) {
     IDirect3DDevice9Ex *d = o ? (IDirect3DDevice9Ex *)o->host : 0;
     unsigned slot = g_vtb_i - g_vt_base_dev;
     static unsigned en;
-    if (dbg() && en++ < 60) fprintf(stderr, "runtime: device slot %u (self %08x)\n", slot, self);
+    if (dbg() && en++ < 200) fprintf(stderr, "runtime: device slot %u %s\n", slot, slot < DEV_SLOT_COUNT ? dev_names[slot] : "?");
     if (!d) { fprintf(stderr, "runtime: device slot %u on no host device\n", slot); ExitProcess(6); }
 
     switch (slot) {
@@ -922,14 +1209,14 @@ static void dev_method(XCtx *c) {
         u32 ppv = DARG(1);
         if (guid_eq(riid, &k_iid_dev9) || guid_eq(riid, &k_iid_dev9ex)) {
             if (ppv) *(u32 *)(xrc_mem + ppv) = o->guest;
-            o->refs++;
+            d3d_addref(o);
             c->eax = 0;
         } else c->eax = 0x80004002u;
         ret_std(c, 12);
         break;
     }
     case D3D_SLOT(IDirect3DDevice9ExVtbl, AddRef): o->refs++; c->eax = o->refs; ret_std(c, 4); break;
-    case D3D_SLOT(IDirect3DDevice9ExVtbl, Release): c->eax = --o->refs; ret_std(c, 4); break;
+    case D3D_SLOT(IDirect3DDevice9ExVtbl, Release): { u32 r = o->refs - 1; d3d_release(o); c->eax = r; } ret_std(c, 4); break;
 
     case D3D_SLOT(IDirect3DDevice9ExVtbl, TestCooperativeLevel): c->eax = 0; ret_std(c, 4); break;
     case D3D_SLOT(IDirect3DDevice9ExVtbl, GetAvailableTextureMem):
@@ -1173,17 +1460,34 @@ static void dev_method(XCtx *c) {
     }
 }
 
-static void build_d3d_vtables(void) {    g_vt_base_d3d9 = vtb_n;
-    g_vt_d3d9 = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
-    for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + g_vt_d3d9 + i * 4) = vtb_add(d3d9_method);
-    g_vt_base_dev = vtb_n;
-    g_vt_device = (u32)((u8 *)galloc(140 * 4) - xrc_mem);
-    for (int i = 0; i < 140; i++) *(u32 *)(xrc_mem + g_vt_device + i * 4) = vtb_add(dev_method);
-    g_vt_base_query = vtb_n;
-    g_vt_query = (u32)((u8 *)galloc(8 * 4) - xrc_mem);
-    for (int i = 0; i < 8; i++) *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
-}
+static void build_d3d_vtables(void) {
+    g_vt_base_d3d9 = vtb_n;
+    g_vt_d3d9 = (u32)((u8 *)galloc(D3D9_SLOT_COUNT * 4) - xrc_mem);
+    for (unsigned i = 0; i < D3D9_SLOT_COUNT; i++)
+        *(u32 *)(xrc_mem + g_vt_d3d9 + i * 4) = vtb_add(d3d9_method);
 
+    g_vt_base_dev = vtb_n;
+    g_vt_device = (u32)((u8 *)galloc(DEV_SLOT_COUNT * 4) - xrc_mem);
+    for (unsigned i = 0; i < DEV_SLOT_COUNT; i++)
+        *(u32 *)(xrc_mem + g_vt_device + i * 4) = vtb_add(dev_method);
+
+    g_vt_base_query = vtb_n;
+    g_vt_query = (u32)((u8 *)galloc(QUERY_SLOT_COUNT * 4) - xrc_mem);
+    for (unsigned i = 0; i < QUERY_SLOT_COUNT; i++)
+        *(u32 *)(xrc_mem + g_vt_query + i * 4) = vtb_add(query_method);
+
+    g_vt_base_buffer = vtb_n;
+    g_vt_buffer = (u32)((u8 *)galloc(5 * 4) - xrc_mem);
+    for (int i = 0; i < 5; i++)
+        *(u32 *)(xrc_mem + g_vt_buffer + i * 4) = vtb_add(buffer_method);
+
+    for (unsigned r = 0; r < D3D_RES_COUNT; r++) {
+        g_res_base[r] = vtb_n;
+        g_res_vt[r] = (u32)((u8 *)galloc(d3d_res[r].count * 4) - xrc_mem);
+        for (unsigned i = 0; i < d3d_res[r].count; i++)
+            *(u32 *)(xrc_mem + g_res_vt[r] + i * 4) = vtb_add(res_method);
+    }
+}
 /* The device call, logged and refused for now: we need to know whether the
  * game reaches it before building a DXVK-backed implementation. */
 static void imp_Direct3DCreate9Ex(XCtx *c) {
@@ -1235,20 +1539,79 @@ static u32 g_wndproc;
 static void imp_RegisterClassExA(XCtx *c) { u32 p = arg_i(c, 0); if (p) g_wndproc = *(u32 *)(xrc_mem + p + 8); c->eax = 1; ret_std(c, 4); }
 /* MONITORINFO is four dwords and two RECTs: byte-identical on both sides, so
  * the host fills it and the guest buffer takes the copy the caller sized. */
-/* D3DX's shader compiler lives in d3dx9_43.dll, which the host may or may not
- * have; log what the game asks of it before deciding how far to take this. */
+/* D3DX's shader compiler lives in the redistributable d3dx9_43.dll, separate
+ * from d3d9 and available in both widths on this host. The source, entry point
+ * and profile are guest strings, which are host-readable as they stand; the
+ * defines are not, because D3DXMACRO carries two pointers and the guest's are
+ * 32-bit. */
+static HMODULE g_d3dx;
+typedef HRESULT (WINAPI *D3DXCompile_t)(const char *, UINT, const D3DXMACRO *, ID3DXInclude *,
+                                        const char *, const char *, DWORD,
+                                        ID3DXBuffer **, ID3DXBuffer **, ID3DXConstantTable **);
+static D3DXCompile_t g_d3dx_compile;
+
 static void imp_D3DXCompileShader(XCtx *c) {
-    /* D3DXCompileShader(pSrcData, SrcDataLen, pDefines, pInclude, pFunctionName,
-     *                   pProfile, Flags, ppShader, ppErrorMsgs, ppConstantTable)
-     * WINAPI: ten arguments, popped by the callee. */
-    const char *src = arg_i(c, 0) ? (const char *)(xrc_mem + arg_i(c, 0)) : "";
-    const char *fn = arg_i(c, 4) ? (const char *)(xrc_mem + arg_i(c, 4)) : "(none)";
-    const char *prof = arg_i(c, 5) ? (const char *)(xrc_mem + arg_i(c, 5)) : "(none)";
-    fprintf(stderr, "runtime: D3DXCompileShader len %u, fn %s, profile %s, flags %08x\n",
-            arg_i(c, 1), fn, prof, arg_i(c, 6));
-    size_t n = strlen(src);
-    if (n) fprintf(stderr, "runtime:   source: %.200s\n", src);
-    c->eax = 0x88760b59u; /* D3DXERR_INVALIDDATA */
+    const char *src = arg_i(c, 0) ? (const char *)(xrc_mem + arg_i(c, 0)) : 0;
+    UINT len = arg_i(c, 1);
+    u32 defs = arg_i(c, 2);
+    const char *fn = arg_i(c, 4) ? (const char *)(xrc_mem + arg_i(c, 4)) : 0;
+    const char *prof = arg_i(c, 5) ? (const char *)(xrc_mem + arg_i(c, 5)) : 0;
+    DWORD flags = arg_i(c, 6);
+    u32 ppShader = arg_i(c, 7), ppErr = arg_i(c, 8), ppTable = arg_i(c, 9);
+
+    if (!g_d3dx_compile) {
+        if (!g_d3dx) g_d3dx = LoadLibraryA("d3dx9_43.dll");
+        if (g_d3dx) g_d3dx_compile = (D3DXCompile_t)(void *)GetProcAddress(g_d3dx, "D3DXCompileShader");
+    }
+    if (!g_d3dx_compile) {
+        fprintf(stderr, "runtime: D3DXCompileShader: no host d3dx9_43.dll\n");
+        c->eax = 0x88760b59u;
+        ret_std(c, 40);
+        return;
+    }
+
+    /* the guest's defines array, rebuilt with host-sized entries */
+    D3DXMACRO *host_defs = 0;
+    if (defs) {
+        unsigned n = 0;
+        while (*(u32 *)(xrc_mem + defs + n * 8) || *(u32 *)(xrc_mem + defs + n * 8 + 4)) n++;
+        host_defs = (D3DXMACRO *)malloc((n + 1) * sizeof *host_defs);
+        if (host_defs) {
+            for (unsigned i = 0; i < n; i++) {
+                u32 nm = *(u32 *)(xrc_mem + defs + i * 8);
+                u32 df = *(u32 *)(xrc_mem + defs + i * 8 + 4);
+                host_defs[i].Name = nm ? (const char *)(xrc_mem + nm) : 0;
+                host_defs[i].Definition = df ? (const char *)(xrc_mem + df) : 0;
+            }
+            host_defs[n].Name = 0;
+            host_defs[n].Definition = 0;
+        }
+    }
+
+    ID3DXBuffer *shader = 0, *errs = 0;
+    ID3DXConstantTable *table = 0;
+    HRESULT hr = g_d3dx_compile(src, len, host_defs, 0, fn, prof, flags,
+                                ppShader ? &shader : 0, ppErr ? &errs : 0, ppTable ? &table : 0);
+    free(host_defs);
+
+    fprintf(stderr, "runtime: D3DXCompileShader(%s, %s) -> %08x", fn ? fn : "?", prof ? prof : "?", (unsigned)hr);
+    if (shader) fprintf(stderr, ", %u bytes", shader->lpVtbl->GetBufferSize(shader));
+    if (errs) {
+        const char *m = (const char *)errs->lpVtbl->GetBufferPointer(errs);
+        if (m) fprintf(stderr, ": %.200s", m);
+    }
+    fprintf(stderr, "\n");
+
+    if (ppShader) {
+        u32 w = shader ? d3d_wrap(D3DK_BUF, shader, g_vt_buffer) : 0;
+        *(u32 *)(xrc_mem + ppShader) = w;
+        fprintf(stderr, "runtime:   ppShader %08x <- %08x, vtable %08x [3]=%08x, vt %08x\n",
+                ppShader, w, w ? *(u32 *)(xrc_mem + w) : 0,
+                w ? *(u32 *)(xrc_mem + *(u32 *)(xrc_mem + w) + 0xc) : 0, g_vt_buffer);
+    }
+    if (ppErr) *(u32 *)(xrc_mem + ppErr) = errs ? d3d_wrap(D3DK_BUF, errs, g_vt_buffer) : 0;
+    if (ppTable) *(u32 *)(xrc_mem + ppTable) = 0; /* the constant table is not wrapped yet */
+    c->eax = (u32)hr;
     ret_std(c, 40);
 }
 static void imp_GetMonitorInfoA(XCtx *c) {
@@ -2836,7 +3199,22 @@ static u32 load(const char *path) {
     return entry;
 }
 
+/* A host fault in a 32/64 boundary layer is usually a bad pointer that a
+ * guest could never produce, so name the faulting address and module. */
+static LONG WINAPI fault_filter(EXCEPTION_POINTERS *ep) {
+    void *a = ep->ExceptionRecord->ExceptionAddress;
+    char path[MAX_PATH] = "";
+    HMODULE m = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m))
+        GetModuleFileNameA(m, path, sizeof path);
+    fprintf(stderr, "runtime: fault %08x at %p in %s\n", (unsigned)ep->ExceptionRecord->ExceptionCode, a,
+            path[0] ? path : "?");
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char **argv) {
+    AddVectoredExceptionHandler(1, fault_filter);
     if (argc < 2) {
         fprintf(stderr, "usage: %s <unmodified Bayonetta.exe>\n", argv[0]);
         return 2;

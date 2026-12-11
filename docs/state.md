@@ -77,13 +77,36 @@ methods that take or return them are translated in both directions. The
 generated table decides which of those a slot does, from the header's own
 parameter types.
 
-The current stop is `D3DXCompileShader` from `d3dx9_43.dll`: the game compiles a
-2,456-byte `vs_3_0` shader with entry `VS` at startup. A 64-bit `d3dx9_43.dll`
-is present in `System32`, so this is a forwarding job like the rest - the source,
-entry point and profile are guest strings that can be passed straight through,
-`pDefines` needs a host-side array, and the returned `ID3DXBuffer` interfaces
-have to be wrapped. Until then the call fails and the game continues without
-that shader.
+`D3DXCompileShader` is forwarded to the host's 64-bit `d3dx9_43.dll` and really
+compiles: the game's startup `vs_3_0` shader comes back as a 344-byte blob in a
+wrapped `ID3DXBuffer`.
+
+Lock and Unlock are staged: `D3DLOCKED_RECT` is 8 bytes in the guest and 16 on
+the host, so a raw forward hands the guest half a host pointer to write through.
+Each lock now gets a guest staging buffer with the host's pitch (pooled by
+power-of-two size, because dynamic buffers are locked every frame), copied back
+at Unlock and copied in when the caller expects existing contents.
+
+The object table is growable and recycles: `Release` now releases the host
+interface and recycles the slot, and `AddRef` mirrors to the host so a guest
+refcount cannot outlive the interface it wraps.
+
+## The current blocker: the renderer is not DXVK
+
+The fault filter added this session names the module on every host fault, and it
+answers a question that was open: `Direct3DCreate9Ex` is being served by
+`C:\WINDOWS\SYSTEM32\d3d9.dll`, the system D3D9, not DXVK. The project's target
+is DXVK's d3d9 over Vulkan, so "first frame on Vulkan" is not currently possible
+regardless of marshalling.
+
+The run now creates a device, compiles its shaders and creates ~70 occlusion
+queries, then faults *inside* the system `d3d9.dll` at the 71st `CreateQuery`.
+That is worth re-testing only against DXVK; chasing a crash in a driver that is
+not the target would be wasted work.
+
+Next: obtain a 64-bit DXVK `d3d9.dll` and load it deliberately (by full path from
+`work/`, not by name, so the system DLL cannot win). Then re-run and see where
+the frame actually stops.
 
 ## Tools that now exist
 
