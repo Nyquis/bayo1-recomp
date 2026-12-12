@@ -2732,10 +2732,18 @@ static char g_exe_path[1024];
 
 static void imp_GetModuleFileNameA(XCtx *c) {
     const char *p = g_exe_path[0] ? g_exe_path : "Bayonetta.exe";
-    u32 n = (u32)strlen(p) + 1, cap = arg_i(c, 2);
-    if (cap < n) n = cap;
-    if (n) memcpy(arg_p(c, 1), p, n);
-    c->eax = n;
+    u32 len = (u32)strlen(p), cap = arg_i(c, 2);
+    if (!cap) { c->eax = 0; ret_std(c, 12); return; }
+    if (cap <= len) {
+        /* Windows truncates, NUL-terminates and returns the buffer size. */
+        memcpy(arg_p(c, 1), p, cap - 1);
+        ((char *)arg_p(c, 1))[cap - 1] = 0;
+        g_last_error = 122;                     /* ERROR_INSUFFICIENT_BUFFER */
+        c->eax = cap;
+    } else {
+        memcpy(arg_p(c, 1), p, len + 1);
+        c->eax = len;                           /* excludes the NUL */
+    }
     ret_std(c, 12);
 }
 
