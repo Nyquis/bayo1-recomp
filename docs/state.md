@@ -153,13 +153,19 @@ was measured rather than assumed:
 
 ## Known gaps
 
-- **The render loop runs but submits nothing.** After the first three presents
-  the game enters its OTG manager loop (`D3DPERF` markers "Reset OT Mapping",
-  "Update", "Draw"), sets device state and creates about two thousand
-  `D3DQUERYTYPE_EVENT` (type 9) queries per tick — but never calls a `Draw*`,
-  `EndScene`, device `Present` or swap-chain `Present`. That is the black
-  window: the loop is alive, the frame is neither drawn nor presented. The
-  query creations are the strongest lead; nothing ever calls a query method.
+- **The frame loop runs and presents, but submits no scene.** Measured over a
+  12 s windowed run: **77 `Present`, 86 `BeginScene`, 86 `EndScene`, 7
+  `DrawPrimitive`, 0 `DrawIndexedPrimitive`, 0 `DrawPrimitiveUP`**. The draws
+  that do happen are the same 2-vertex, position-only triangle strip with
+  `SetTexture(0, NULL)`, so the back buffer is entirely black (verified by
+  `XRC_DUMPFRAME` at presents 1, 20 and 50: every pixel is `000000`).
+  The main thread spends the loop dispatching five jobs to the twelve-worker
+  pool, posting three semaphores and then waiting, between the `D3DPERF`
+  markers "Reset OT Mapping", "OT Manager Update" and "OT Manager Draw". Device
+  calls are almost all `CreateQuery` (199 of the first 200). The game streams
+  10-26 MB of CPK in the first seconds and then stops reading, so the scene
+  that would be drawn is never produced: the next investigation is that stall,
+  not the device.
 - Input is answered but not read: DirectInput reports a connected device with
   no keys, XInput reports no pad.
 - Audio is not implemented; the game tolerates the interface but emits nothing.
