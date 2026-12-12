@@ -2536,6 +2536,51 @@ static void imp_D3DXGetShaderConstantTable(XCtx *c) {
     c->eax = (u32)hr;
     ret_std(c, 8);
 }
+/* D3DXFloat32To16Array: vertex streams are converted to D3DXFLOAT16 on their
+ * way to the device. The host D3DX does the exact conversion; only the two
+ * guest buffers need marshalling. */
+static u16 f32_to_f16(float f) {
+    u32 x; memcpy(&x, &f, 4);
+    u32 sign = (x >> 16) & 0x8000u;
+    s32 e = (s32)((x >> 23) & 0xff) - 127 + 15;
+    u32 m = x & 0x7fffffu;
+    if (((x >> 23) & 0xff) == 0xff) return (u16)(sign | 0x7c00u | (m ? 0x200u : 0));
+    if (e >= 0x1f) return (u16)(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (u16)sign;
+        m |= 0x800000u;
+        int shift = 14 - e;
+        u32 r = m >> shift;
+        u32 rem = m & ((1u << shift) - 1);
+        u32 half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (r & 1))) r++;
+        return (u16)(sign | r);
+    }
+    u32 r = m >> 13, rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
+    if (r == 0x400u) { r = 0; e++; if (e >= 0x1f) return (u16)(sign | 0x7c00u); }
+    return (u16)(sign | ((u32)e << 10) | r);
+}
+static void imp_D3DXFloat32To16Array(XCtx *c) {
+    u32 out = arg_i(c, 0), in = arg_i(c, 1), n = arg_i(c, 2);
+    if (n && in && out) {
+        float *src = (float *)malloc(n * sizeof(float));
+        u16 *dst = (u16 *)malloc(n * sizeof(u16));
+        if (src && dst) {
+            memcpy(src, xrc_mem + in, n * sizeof(float));
+            if (!g_d3dx) g_d3dx = LoadLibraryA("d3dx9_43.dll");
+            void (*fn)(void *, const void *, unsigned) = 0;
+            if (g_d3dx) fn = (void (*)(void *, const void *, unsigned))(void *)GetProcAddress(g_d3dx, "D3DXFloat32To16Array");
+            if (fn) fn(dst, src, n);
+            else for (u32 i = 0; i < n; i++) dst[i] = f32_to_f16(src[i]);
+            memcpy(xrc_mem + out, dst, n * sizeof(u16));
+        }
+        free(dst);
+        free(src);
+    }
+    c->eax = out;
+    ret_std(c, 12);
+}
 static void imp_D3DXCompileShader(XCtx *c) {
     const char *src = arg_i(c, 0) ? (const char *)(xrc_mem + arg_i(c, 0)) : 0;
     UINT len = arg_i(c, 1);
@@ -3548,6 +3593,18 @@ static void imp__strlwr_s(XCtx *c) {
     ret_cdecl(c);
 }
 static void imp_strncpy_s(XCtx *c) { strncpy((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2)), arg_i(c, 1)); c->eax = 0; ret_cdecl(c); }
+static void imp_strncat_s(XCtx *c) {
+    char *d = (char *)(xrc_mem + arg_i(c, 0));
+    size_t cap = arg_i(c, 1), cnt = arg_i(c, 3);
+    const char *s = (const char *)(xrc_mem + arg_i(c, 2));
+    size_t dl = strlen(d), room = (cap && dl < cap) ? cap - 1 - dl : 0;
+    size_t k = 0;
+    if (cnt == 0xffffffffu) cnt = room;             /* _TRUNCATE */
+    while (k < cnt && k < room && s[k]) { d[dl + k] = s[k]; k++; }
+    if (cap) d[dl + k] = 0;
+    c->eax = 0;
+    ret_cdecl(c);
+}
 static void imp_strcat_s(XCtx *c) { strcat((char *)(xrc_mem + arg_i(c, 0)), (const char *)(xrc_mem + arg_i(c, 2))); c->eax = 0; ret_cdecl(c); }
 static void imp_memcpy_s(XCtx *c) { memcpy(xrc_mem + arg_i(c, 0), xrc_mem + arg_i(c, 2), arg_i(c, 3)); c->eax = 0; ret_cdecl(c); }
 static void imp_atoi(XCtx *c) { c->eax = (u32)atoi((const char *)(xrc_mem + arg_i(c, 0))); ret_cdecl(c); }
@@ -4385,6 +4442,7 @@ static const ImpEntry imp_table[] = {
     {"d3dx9_43.dll!D3DXCreateTextureFromFileInMemoryEx", imp_D3DXCreateTextureFromFileInMemoryEx},
     {"d3dx9_43.dll!D3DXCreateCubeTextureFromFileInMemoryEx", imp_D3DXCreateCubeTextureFromFileInMemoryEx},    {"d3dx9_43.dll!D3DXCompileShader", imp_D3DXCompileShader},
     {"d3dx9_43.dll!D3DXGetShaderConstantTable", imp_D3DXGetShaderConstantTable},
+    {"d3dx9_43.dll!D3DXFloat32To16Array", imp_D3DXFloat32To16Array},
     {"d3dx9_43.dll!D3DXVec3TransformNormal", imp_D3DXVec3TransformNormal},
     {"d3dx9_43.dll!D3DXVec3TransformCoord", imp_D3DXVec3TransformCoord},
     {"d3dx9_43.dll!D3DXVec3Normalize", imp_D3DXVec3Normalize},
@@ -4596,6 +4654,7 @@ static const ImpEntry imp_table[] = {
     {"MSVCR100.dll!strncpy_s", imp_strncpy_s},
     {"MSVCR100.dll!_strlwr_s", imp__strlwr_s},
     {"MSVCR100.dll!strcat_s", imp_strcat_s},
+    {"MSVCR100.dll!strncat_s", imp_strncat_s},
     {"MSVCR100.dll!memcpy_s", imp_memcpy_s},
     {"MSVCR100.dll!atoi", imp_atoi},
     {"MSVCR100.dll!strtol", imp_strtol},
