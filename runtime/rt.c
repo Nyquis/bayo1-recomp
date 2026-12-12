@@ -579,6 +579,11 @@ static void vtb_appid(XCtx *c) { c->eax = 460790u; ret_std(c, 0); }
 /* slot 0 is read as a boolean by 0x00C7FF60 (`movzx eax, al`): the shape of
  * an ownership/availability query (BIsSubscribed and friends). */
 static void vtb_one0(XCtx *c) { c->eax = 1; ret_std(c, 0); }
+/* ISteamApps008 slot 4 is GetCurrentGameLanguage(): its result is strcmp'd
+ * against "japanese" at 0x00C77D90. A NULL return made the game read address
+ * zero for the comparison; answer with the language this install uses. */
+static u32 g_lang_en;
+static void vtb_lang(XCtx *c) { c->eax = g_lang_en; ret_std(c, 0); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -634,6 +639,9 @@ static void build_vtables(void) {
     *(u32 *)(xrc_mem + ivt + 0 * 4) = vtb_add(vtb_one0);
     *(u32 *)(xrc_mem + ivt + 2 * 4) = vtb_add(vtb_steamid);
     *(u32 *)(xrc_mem + ivt + 3 * 4) = vtb_add(vtb_zero1);
+    g_lang_en = (u32)((u8 *)galloc(8) - xrc_mem);
+    memcpy(xrc_mem + g_lang_en, "english", 8);
+    *(u32 *)(xrc_mem + ivt + 4 * 4) = vtb_add(vtb_lang);
     *(u32 *)(xrc_mem + ivt + 5 * 4) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 8 * 4) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 9 * 4) = vtb_add(vtb_appid);
