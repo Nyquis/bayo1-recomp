@@ -572,13 +572,69 @@ static void vtb_zero1(XCtx *c) {
     c->eax = 0; ret_std(c, 4);
 }
 
+/* ---- real Steam client bridge ----
+ * Same approach as scarborough: load steamclient64.dll (XRC_STEAM64_PATH), set
+ * SteamAppId in our environment, get the client through its CreateInterface,
+ * make a pipe and connect to the global user, then fetch the interfaces the
+ * game asks for. Only the boot gates are answered from it for now; everything
+ * else stays on the offline fakes, so a machine without Steam still boots. */
+static HMODULE g_steam64;
+static int g_steam_hpipe, g_steam_huser;
+static void *g_steam_h_user, *g_steam_h_utils, *g_steam_h_apps;
+static u32 g_steam_appid_v = 460790u;
+static u64 g_steam_id_v = 0x01100001000707F6ull;
+
+static uintptr_t sv0(void *o, unsigned i) { return ((uintptr_t (*)(void *))(*(void ***)o)[i])(o); }
+static uintptr_t sv1(void *o, unsigned i, uintptr_t a) { return ((uintptr_t (*)(void *, uintptr_t))(*(void ***)o)[i])(o, a); }
+static uintptr_t sv2(void *o, unsigned i, uintptr_t a, uintptr_t b) { return ((uintptr_t (*)(void *, uintptr_t, uintptr_t))(*(void ***)o)[i])(o, a, b); }
+static uintptr_t sv3(void *o, unsigned i, uintptr_t a, uintptr_t b, uintptr_t c) { return ((uintptr_t (*)(void *, uintptr_t, uintptr_t, uintptr_t))(*(void ***)o)[i])(o, a, b, c); }
+/* MSVC x64 returns the 8-byte CSteamID through a hidden pointer in RDX. */
+static u64 sv_csteamid(void *o, unsigned i) {
+    unsigned long long v = 0;
+    ((unsigned long long (*)(void *, unsigned long long *))(*(void ***)o)[i])(o, &v);
+    return v;
+}
+
+static void steam64_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *p = getenv("XRC_STEAM64_PATH");
+    if (!p || !*p) { fprintf(stderr, "runtime: steam64 not configured, using offline fakes\n"); return; }
+    SetEnvironmentVariableA("SteamAppId", "460790");
+    SetEnvironmentVariableA("SteamGameId", "460790");
+    g_steam64 = LoadLibraryExA(p, 0, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!g_steam64) {
+        fprintf(stderr, "runtime: steam64 load %s failed (%lu), offline fakes\n", p, (unsigned long)GetLastError());
+        return;
+    }
+    void *(*ci)(const char *, int *) = (void *(*)(const char *, int *))GetProcAddress(g_steam64, "CreateInterface");
+    if (!ci) { fprintf(stderr, "runtime: steam64 has no CreateInterface, offline fakes\n"); return; }
+    int rc = 0;
+    void *client = ci("SteamClient017", &rc);
+    if (!client) { fprintf(stderr, "runtime: steam64 SteamClient017 unavailable (%d), offline fakes\n", rc); return; }
+    g_steam_hpipe = (int)sv0(client, 0);                              /* CreateSteamPipe */
+    g_steam_huser = (int)sv1(client, 2, (uintptr_t)g_steam_hpipe);     /* ConnectToGlobalUser */
+    if (!g_steam_hpipe || !g_steam_huser) {
+        fprintf(stderr, "runtime: steam64 no pipe/user (is Steam running and logged in?), offline fakes\n");
+        return;
+    }
+    g_steam_h_user  = (void *)sv3(client, 5,  (uintptr_t)g_steam_huser, (uintptr_t)g_steam_hpipe, (uintptr_t)"SteamUser019");
+    g_steam_h_utils = (void *)sv2(client, 9,  (uintptr_t)g_steam_hpipe, (uintptr_t)"SteamUtils008");
+    g_steam_h_apps  = (void *)sv3(client, 15, (uintptr_t)g_steam_huser, (uintptr_t)g_steam_hpipe, (uintptr_t)"STEAMAPPS_INTERFACE_VERSION008");
+    if (g_steam_h_utils) { u32 a = (u32)sv0(g_steam_h_utils, 9); if (a) g_steam_appid_v = a; }
+    if (g_steam_h_user)  { u64 id = sv_csteamid(g_steam_h_user, 2); if (id) g_steam_id_v = id; }
+    fprintf(stderr, "runtime: steam64 online: pipe %d user %d appid %u id %016llx\n",
+            g_steam_hpipe, g_steam_huser, g_steam_appid_v, (unsigned long long)g_steam_id_v);
+}
+
 /* ISteamUtils008 slot 9 is GetAppID(). 0x00C7CC3C calls it and treats a zero
  * return as "Steam is not usable", which is the black-screen gate: the whole
- * Steam block at 0x5B6BE38 is then skipped. Bayonetta's Steam AppID is 460790. */
-static void vtb_appid(XCtx *c) { c->eax = 460790u; ret_std(c, 0); }
+ * Steam block at 0x5B6BE38 is then skipped. */
+static void vtb_appid(XCtx *c) { c->eax = g_steam_appid_v; ret_std(c, 0); }
 /* slot 0 is read as a boolean by 0x00C7FF60 (`movzx eax, al`): the shape of
  * an ownership/availability query (BIsSubscribed and friends). */
-static void vtb_one0(XCtx *c) { c->eax = 1; ret_std(c, 0); }
+static void vtb_one0(XCtx *c) { c->eax = g_steam_h_apps ? (sv0(g_steam_h_apps, 0) ? 1u : 0u) : 1u; ret_std(c, 0); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -593,8 +649,8 @@ static u64 g_steamid = 0x01100001000707F6ull;   /* AppID 460790, the Steam build
 static void vtb_steamid(XCtx *c) {
     u32 p = arg_i(c, 0);
     if (p) {
-        *(u32 *)(xrc_mem + p) = (u32)g_steamid;
-        *(u32 *)(xrc_mem + p + 4) = (u32)(g_steamid >> 32);
+        *(u32 *)(xrc_mem + p) = (u32)g_steam_id_v;
+        *(u32 *)(xrc_mem + p + 4) = (u32)(g_steam_id_v >> 32);
     }
     c->eax = p;
     ret_std(c, 4);
@@ -3590,10 +3646,10 @@ static void imp_SteamAPI_UnregisterCallback(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RegisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_UnregisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_RunCallbacks(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_Init(XCtx *c) { c->eax = 1; ret_cdecl(c); } /* the game aborts when this fails */
+static void imp_SteamAPI_Init(XCtx *c) { steam64_init(); c->eax = 1; ret_cdecl(c); } /* the game aborts when this fails */
 static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
-static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = 1; ret_cdecl(c); }
+static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = g_steam_hpipe ? (u32)g_steam_hpipe : 1u; ret_cdecl(c); }
+static void imp_SteamAPI_GetHSteamUser(XCtx *c) { c->eax = g_steam_huser ? (u32)g_steam_huser : 1u; ret_cdecl(c); }
 static void imp_SteamAPI_RestartAppIfNecessary(XCtx *c) { c->eax = 0; ret_cdecl(c); }
 /* Per-interface objects were tried and reverted: returning a fresh object here
  * left the client pointer the game keeps at 0x05B6BE6C null, because the client
@@ -4450,6 +4506,7 @@ static void manual_time_init(XCtx *c) {
     c->esp += 4;
 }
 static void manual_ok(XCtx *c) {
+    steam64_init();     /* the replaced function is the game's Steam init */
     c->eax = 1;
     c->eip = *(u32 *)(xrc_mem + c->esp);
     c->esp += 4;
