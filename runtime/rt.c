@@ -2529,9 +2529,10 @@ static void imp_UnregisterClassA(XCtx *c) { c->eax = 1; ret_std(c, 8); }
 static void imp_SetClassLongA(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 static void imp_SendMessageA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
 static void imp_DefWindowProcA(XCtx *c) { c->eax = 0; ret_std(c, 16); }
-static void imp_GetFocus(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_GetFocus(XCtx *c) { c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 0); }
 static void imp_SetForegroundWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
-static void imp_GetActiveWindow(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void imp_GetActiveWindow(XCtx *c) { c->eax = g_hwnd ? g_guest_hwnd : 0; ret_std(c, 0); }
+static void imp_IsIconic(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_SetActiveWindow(XCtx *c) { c->eax = 0; ret_std(c, 4); }
 static void imp_DestroyWindow(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 
@@ -4157,6 +4158,7 @@ static const ImpEntry imp_table[] = {
     {"USER32.dll!GetFocus", imp_GetFocus},
     {"USER32.dll!SetForegroundWindow", imp_SetForegroundWindow},
     {"USER32.dll!GetActiveWindow", imp_GetActiveWindow},
+    {"USER32.dll!IsIconic", imp_IsIconic},
     {"USER32.dll!SetActiveWindow", imp_SetActiveWindow},
     {"USER32.dll!DestroyWindow", imp_DestroyWindow},
     {"USER32.dll!FindWindowA", imp_FindWindowA},
