@@ -551,13 +551,22 @@ static void vtb_this0(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
 static void vtb_this1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
+/* XRC_DEBUG: every fake-Steam method call, with the guest call site. The
+ * caller sits above the return address and the stack arguments the stub will
+ * pop, so the offset depends on the method's arity. */
+static void steam_hit(const char *name, XCtx *c, unsigned nargs) {
+    static unsigned n;
+    if (!dbg() || n++ >= 160) return;
+    fprintf(stderr, "runtime: steam %s -> %08x from %08x\n", name, c->eax,
+            *(u32 *)(xrc_mem + c->esp + 4 * nargs));
+}
 static void vtb_zero0(XCtx *c) {
     if (g_vtb_i >= g_vt_base_iface && g_vtb_i < g_vt_base_iface + 32) {
         static unsigned n;
         if (n++ < 40) fprintf(stderr, "runtime: steam iface slot %u (zero0) ret %08x\n",
                               g_vtb_i - g_vt_base_iface, *(u32 *)(xrc_mem + c->esp));
     }
-    c->eax = 0; ret_std(c, 0);
+    c->eax = 0; steam_hit("zero0", c, 0); ret_std(c, 0);
 }
 /* returns 0 and pops one *stack* argument. The call site is `mov ecx,[obj];
  * push edi; call [vtbl+0x20]` - a thiscall, so `this` is in ecx and only one
@@ -569,21 +578,24 @@ static void vtb_zero1(XCtx *c) {
         if (n++ < 40) fprintf(stderr, "runtime: steam iface slot %u (zero1) ret %08x\n",
                               g_vtb_i - g_vt_base_iface, *(u32 *)(xrc_mem + c->esp));
     }
-    c->eax = 0; ret_std(c, 4);
+    c->eax = 0; steam_hit("zero1", c, 1); ret_std(c, 4);
 }
 
 /* ISteamUtils008 slot 9 is GetAppID(). 0x00C7CC3C calls it and treats a zero
  * return as "Steam is not usable", which is the black-screen gate: the whole
- * Steam block at 0x5B6BE38 is then skipped. Bayonetta's Steam AppID is 460790. */
-static void vtb_appid(XCtx *c) { c->eax = 460790u; ret_std(c, 0); }
+ * Steam block at 0x5B6BE38 is then skipped. Bayonetta's Steam AppID is 460790.
+ * XRC_STEAM_APPID overrides it, so the blocked and unblocked boot paths can be
+ * compared in one build. */
+static u32 g_steam_appid = 460790u;
+static void vtb_appid(XCtx *c) { c->eax = g_steam_appid; steam_hit("appid", c, 0); ret_std(c, 0); }
 /* slot 0 is read as a boolean by 0x00C7FF60 (`movzx eax, al`): the shape of
  * an ownership/availability query (BIsSubscribed and friends). */
-static void vtb_one0(XCtx *c) { c->eax = 1; ret_std(c, 0); }
+static void vtb_one0(XCtx *c) { c->eax = 1; steam_hit("one0", c, 0); ret_std(c, 0); }
 /* ISteamApps008 slot 4 is GetCurrentGameLanguage(): its result is strcmp'd
  * against "japanese" at 0x00C77D90. A NULL return made the game read address
  * zero for the comparison; answer with the language this install uses. */
 static u32 g_lang_en;
-static void vtb_lang(XCtx *c) { c->eax = g_lang_en; ret_std(c, 0); }
+static void vtb_lang(XCtx *c) { c->eax = g_lang_en; steam_hit("lang", c, 0); ret_std(c, 0); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -602,11 +614,13 @@ static void vtb_steamid(XCtx *c) {
         *(u32 *)(xrc_mem + p + 4) = (u32)(g_steamid >> 32);
     }
     c->eax = p;
+    steam_hit("steamid", c, 1);
     ret_std(c, 4);
 }
 static u32 g_vt_streambuf, g_vt_ios;
 
 static void build_vtables(void) {
+    { const char *e = getenv("XRC_STEAM_APPID"); if (e) g_steam_appid = (u32)strtoul(e, 0, 0); }
     void (*kinds[15])(XCtx *) = {
         vtb_this0, vtb_this0, vtb_this0, vtb_this1, vtb_this1, vtb_this0,
         vtb_this0, vtb_this0, vtb_this2, vtb_this2, vtb_this3, vtb_this2,
@@ -2504,6 +2518,11 @@ static void imp_PeekMessageA(XCtx *c) {
          * can never return zero. Validate on dequeue so the queue can drain;
          * the guest still sees the message in its MSG. */
         if (m.message == 0x000F) ValidateRect(g_hwnd, 0);
+        if (dbg()) {
+            static unsigned nm;
+            if (nm++ < 80) fprintf(stderr, "runtime: msg %04x wp %08x lp %08x\n",
+                                   m.message, (u32)m.wParam, (u32)m.lParam);
+        }
         u32 *p = (u32 *)arg_p(c, 0);
         p[0] = g_guest_hwnd;   /* hwnd */
         p[1] = m.message;
@@ -3667,15 +3686,33 @@ static void imp_wcstombs(XCtx *c) {
     ret_cdecl(c);
 }
 
-static void imp_exit(XCtx *c) {
-    fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
-    /* The ring holds four thousand entries; dumping all of them buries
-     * everything else. The tail is what matters. */
+/* The startup story: the import tail, plus (under XRC_DEBUG) the first-call
+ * order and the exact interleaving. Dumped on a clean exit and on a null call,
+ * because an early shutdown and a shutdown crash are the same story. */
+static void dump_startup(void) {
+    static volatile LONG dumping;
+    if (InterlockedExchange(&dumping, 1)) return;
     unsigned top = imp_ring_n;
     unsigned have = top < 40u ? top : 40u;
     fprintf(stderr, "runtime: last imports (%u of %u):\n", have, top);
     for (unsigned i = top - have; i < top; i++)
         fprintf(stderr, "runtime:   %s -> %08x\n", imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
+    if (!dbg()) return;
+    fprintf(stderr, "runtime: first-call order (%u distinct):\n", imp_nfirst);
+    for (unsigned i = 0; i < imp_nfirst; i++)
+        fprintf(stderr, "runtime:   %3u %s\n", i, imp_name[imp_first[i]]);
+    /* The tail of the ring in exact order: where the boot stopped and the
+     * shutdown began, without the thousands of static-initialiser registrations. */
+    unsigned from = top > 200 ? top - 200 : 0;
+    fprintf(stderr, "runtime: import sequence %u..%u:\n", from, top);
+    for (unsigned i = from; i < top; i++)
+        fprintf(stderr, "runtime:   %4u %s -> %08x\n", i,
+                imp_name[imp_ring[i % 4096].idx], imp_ring[i % 4096].ret);
+}
+
+static void imp_exit(XCtx *c) {
+    fprintf(stderr, "runtime: exit(%d) called from %08x\n", (int)arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
+    dump_startup();
     fatal_exit(arg_i(c, 0));
 }
 static void imp_free(XCtx *c) { ret_cdecl(c); }
@@ -4634,6 +4671,7 @@ void xrc_dispatch(XCtx *c, u32 t) {
           shown++;
       }
     }
+    dump_startup();
     fflush(stderr);
     ExitProcess(3);
 }
