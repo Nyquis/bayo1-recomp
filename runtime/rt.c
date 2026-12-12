@@ -204,10 +204,47 @@ static void imp_HeapFree(XCtx *c) { c->eax = 1; ret_std(c, 12); }
 static void imp_HeapReAlloc(XCtx *c) { c->eax = arg_i(c, 2); ret_std(c, 16); }
 static void imp_HeapSize(XCtx *c) { c->eax = 0; ret_std(c, 12); }
 
-static void imp_InitializeCriticalSectionAndSpinCount(XCtx *c) { c->eax = 1; ret_std(c, 8); }
-static void imp_InitializeCriticalSection(XCtx *c) { ret_std(c, 4); }
-static void imp_EnterCriticalSection(XCtx *c) { EnterCriticalSection(&g_cs_lock); ret_std(c, 4); }
-static void imp_LeaveCriticalSection(XCtx *c) { LeaveCriticalSection(&g_cs_lock); ret_std(c, 4); }
+/* Guest critical sections are per object. Mapping every guest
+ * CRITICAL_SECTION onto one host lock serialised unrelated work, and the game
+ * holds some of those sections across blocking waits: a worker waiting for
+ * another thread to enter "a" critical section then deadlocked the whole job
+ * graph. Each guest address gets its own recursive host section, kept in a
+ * fixed-size open-addressed table (addresses are reused, so entries stay). */
+typedef struct { u32 guest; CRITICAL_SECTION cs; } GCS;
+#define GCS_SIZE 8192u
+static GCS g_gcs[GCS_SIZE];
+static CRITICAL_SECTION g_gcs_meta;
+
+static CRITICAL_SECTION *gcs_of(u32 guest, int create) {
+    unsigned h = (guest * 2654435761u) & (GCS_SIZE - 1);
+    EnterCriticalSection(&g_gcs_meta);
+    for (unsigned i = 0; i < GCS_SIZE; i++) {
+        GCS *e = &g_gcs[(h + i) & (GCS_SIZE - 1)];
+        if (e->guest == guest) { LeaveCriticalSection(&g_gcs_meta); return &e->cs; }
+        if (!e->guest) {
+            if (!create) { LeaveCriticalSection(&g_gcs_meta); return 0; }
+            e->guest = guest;
+            InitializeCriticalSection(&e->cs);
+            LeaveCriticalSection(&g_gcs_meta);
+            return &e->cs;
+        }
+    }
+    LeaveCriticalSection(&g_gcs_meta);
+    fprintf(stderr, "runtime: guest critical-section table full (%08x)\n", guest);
+    return 0;
+}
+static void imp_InitializeCriticalSectionAndSpinCount(XCtx *c) { gcs_of(arg_i(c, 0), 1); c->eax = 1; ret_std(c, 8); }
+static void imp_InitializeCriticalSection(XCtx *c) { gcs_of(arg_i(c, 0), 1); ret_std(c, 4); }
+static void imp_EnterCriticalSection(XCtx *c) {
+    CRITICAL_SECTION *p = gcs_of(arg_i(c, 0), 1);
+    if (p) EnterCriticalSection(p);
+    ret_std(c, 4);
+}
+static void imp_LeaveCriticalSection(XCtx *c) {
+    CRITICAL_SECTION *p = gcs_of(arg_i(c, 0), 0);
+    if (p) LeaveCriticalSection(p);
+    ret_std(c, 4);
+}
 static void imp_DeleteCriticalSection(XCtx *c) { ret_std(c, 4); }
 static void imp_Sleep(XCtx *c) { Sleep(arg_i(c, 0)); ret_std(c, 4); }
 void xrc_ret(u32 v) { fprintf(stderr, "runtime: ret %08x\n", v); }
@@ -5124,6 +5161,7 @@ int main(int argc, char **argv) {
     u32 entry = load(argv[1]);
     InitializeCriticalSection(&g_heap_lock);
     InitializeCriticalSection(&g_cs_lock);
+    InitializeCriticalSection(&g_gcs_meta);
     setup_teb();
     build_fn_index();
     build_vtables();
