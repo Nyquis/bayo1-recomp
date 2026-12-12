@@ -160,18 +160,47 @@ was measured rather than assumed:
 ## Known gaps
 
 - **The frame loop runs and presents, but still submits no indexed scene.** A
-  measured 35 s windowed run presents **1773** frames, ends 1773 scenes and
-  issues **7195 `DrawPrimitive`**, but still **zero `DrawIndexedPrimitive`** and
-  zero `DrawPrimitiveUP`. Every draw is the same 2-vertex, position-only
-  triangle strip with `SetTexture(0, NULL)`, so the back buffer is still all
-  zero (`XRC_DUMPFRAME` at present 800: every pixel is `000000`). CPK reads
-  stop at **79,899,364 bytes** after about 12 s while presenting continues, so
-  the next question is what stops the streamer, not the device.
-- Input is answered but not read: DirectInput reports a connected device with
-  no keys, XInput reports no pad.
+  measured 25 s windowed run presents **1280** frames with **7000
+  `SetTexture`, 2200 `SetIndices`, 4300 `DrawPrimitive`**, but **zero
+  `DrawIndexedPrimitive`** and a scene manager that stays `0`. Every dumped
+  frame is all zero (`XRC_DUMPFRAME` at presents 300, 400, 500, 800). CPK reads
+  stop at ~80 MB after about 12 s while presenting continues.
+- **Input is answered but not read.** DirectInput reports a connected keyboard
+  with no keys and XInput reports no pad, so the frontend has no way to take a
+  button. An opt-in synthetic tap (`XRC_INPUT_TAP`) made no difference, and the
+  game's own UI edge/repeat words stayed zero, so this frontend is not merely
+  waiting for input.
 - Audio is not implemented; the game tolerates the interface but emits nothing.
 - Saves: the registry layer reads nothing, so the game starts from defaults.
   Writing has not been exercised (the file layer only reads).
+
+## Frontend gate: what was tested
+
+The black frame was attacked as "the frontend never advances" rather than as a
+drawing bug, with a pass criterion of any one of: scene manager non-null, an
+indexed draw, or a non-black frame.
+
+| Test | Result |
+|---|---|
+| Synthetic input (`XRC_INPUT_TAP`, Enter/Space/Z/A) | no change; UI words stay 0 |
+| Steam `UserStatsReceived_t` (offline synthesis, matches the reference) | callback delivered once; no change |
+| Intro movie (`syukyaku_A.sfd` missing from this install) | with a stand-in, opens and reads 2.4 MB, then stops; frame still black |
+
+The remaining untested hypotheses are the save-state gate and either the
+frontend state machine itself or render-to-target correctness. Both are where
+the reference recompilation is far ahead, which is why the gate exists.
+
+## Reference recompilation (Scarborough, GPL-3.0)
+
+`github.com/Zexyen/scarborough` is an independent Bayonetta PC recompilation
+under GPL-3.0, so it can be read and quoted with attribution. It confirmed
+three things measured here independently: guest critical sections are per
+address (recursive), save files are opened with `FILE_FLAG_OVERLAPPED` and
+served synchronously, and the offline path must synthesise
+`UserStatsReceived_t` for the game's stats initialisation. Its intro-movie
+skip blocks the opens of `B_US_0000.sfd`, `PlatinumGames.sfd` and
+`syukyaku_A.sfd` ("the game copes"), which is how the missing `_A` in this
+install was explained.
 
 ## Diagnostics worth keeping
 
