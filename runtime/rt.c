@@ -537,6 +537,7 @@ static u32 g_co_init;
 
 static void (*vtb_fn[VTB_MAX])(XCtx *);
 static unsigned vtb_n;
+static unsigned g_vt_base_iface;        /* first stub of the generic Steam interface */
 static __thread unsigned g_vtb_i;       /* index of the stub being dispatched */
 
 static u32 vtb_add(void (*fn)(XCtx *)) {
@@ -550,12 +551,34 @@ static void vtb_this0(XCtx *c) { c->eax = c->ecx; ret_std(c, 0); }
 static void vtb_this1(XCtx *c) { c->eax = c->ecx; ret_std(c, 4); }
 static void vtb_this2(XCtx *c) { c->eax = c->ecx; ret_std(c, 8); }
 static void vtb_this3(XCtx *c) { c->eax = c->ecx; ret_std(c, 12); }
-static void vtb_zero0(XCtx *c) { c->eax = 0; ret_std(c, 0); }
+static void vtb_zero0(XCtx *c) {
+    if (g_vtb_i >= g_vt_base_iface && g_vtb_i < g_vt_base_iface + 32) {
+        static unsigned n;
+        if (n++ < 40) fprintf(stderr, "runtime: steam iface slot %u (zero0) ret %08x\n",
+                              g_vtb_i - g_vt_base_iface, *(u32 *)(xrc_mem + c->esp));
+    }
+    c->eax = 0; ret_std(c, 0);
+}
 /* returns 0 and pops one *stack* argument. The call site is `mov ecx,[obj];
  * push edi; call [vtbl+0x20]` - a thiscall, so `this` is in ecx and only one
  * word is on the stack. Popping 8 here instead of 4 is what made the guest
  * stack grow by four bytes on every pass of the loop at 0x00c77320. */
-static void vtb_zero1(XCtx *c) { c->eax = 0; ret_std(c, 4); }
+static void vtb_zero1(XCtx *c) {
+    if (g_vtb_i >= g_vt_base_iface && g_vtb_i < g_vt_base_iface + 32) {
+        static unsigned n;
+        if (n++ < 40) fprintf(stderr, "runtime: steam iface slot %u (zero1) ret %08x\n",
+                              g_vtb_i - g_vt_base_iface, *(u32 *)(xrc_mem + c->esp));
+    }
+    c->eax = 0; ret_std(c, 4);
+}
+
+/* ISteamUtils008 slot 9 is GetAppID(). 0x00C7CC3C calls it and treats a zero
+ * return as "Steam is not usable", which is the black-screen gate: the whole
+ * Steam block at 0x5B6BE38 is then skipped. Bayonetta's Steam AppID is 460790. */
+static void vtb_appid(XCtx *c) { c->eax = 460790u; ret_std(c, 0); }
+/* slot 0 is read as a boolean by 0x00C7FF60 (`movzx eax, al`): the shape of
+ * an ownership/availability query (BIsSubscribed and friends). */
+static void vtb_one0(XCtx *c) { c->eax = 1; ret_std(c, 0); }
 
 /* ---- a fake ISteamUser ----
  * The game aborts startup when SteamAPI_Init fails, so it cannot run offline.
@@ -600,6 +623,7 @@ static void build_vtables(void) {
     g_steam_user = sobj;
 
     /* A generic interface: every method answers 0 with no arguments. */
+    g_vt_base_iface = vtb_n;
     u32 ivt = (u32)((u8 *)galloc(32 * 4) - xrc_mem);
     for (int i = 0; i < 32; i++) *(u32 *)(xrc_mem + ivt + i * 4) = vtb_add(vtb_zero0);
     /* Slots 5, 8, 0x2C and 0x34 are each called with one stack argument: zero0
@@ -607,9 +631,12 @@ static void build_vtables(void) {
      * data address. 0x2C is SteamController003's from 0x00C773BE, 8 from its
      * 0x00C7734E, 5 from 0x00C777A6 and 0x34 from 0x00C85318 (`push edx; call
      * [eax+0x34]`, the callee pops). */
+    *(u32 *)(xrc_mem + ivt + 0 * 4) = vtb_add(vtb_one0);
+    *(u32 *)(xrc_mem + ivt + 2 * 4) = vtb_add(vtb_steamid);
     *(u32 *)(xrc_mem + ivt + 3 * 4) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 5 * 4) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 8 * 4) = vtb_add(vtb_zero1);
+    *(u32 *)(xrc_mem + ivt + 9 * 4) = vtb_add(vtb_appid);
     *(u32 *)(xrc_mem + ivt + 0x2C) = vtb_add(vtb_zero1);
     *(u32 *)(xrc_mem + ivt + 0x34) = vtb_add(vtb_zero1);
     u32 iobj = (u32)((u8 *)galloc(4) - xrc_mem);
