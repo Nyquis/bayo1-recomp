@@ -47,6 +47,18 @@ static XFn translation_of(u32 a) {
     return 0;
 }
 
+/* The translated function that contains address a: what a return address on
+ * the guest stack means. The table is sorted by address. */
+static u32 fn_start_of(u32 a) {
+    unsigned lo = 0, hi = xrc_nfns;
+    u32 best = 0;
+    while (lo < hi) {
+        unsigned m = (lo + hi) / 2;
+        if (xrc_fns[m].addr <= a) { best = xrc_fns[m].addr; lo = m + 1; } else hi = m;
+    }
+    return best;
+}
+
 /* Imports: each slot gets a guest address of its own in this range, so the
  * dispatcher can name the one that was called. */
 #define IMP_BASE 0xfff00000u
@@ -250,12 +262,24 @@ static void imp_ResumeThread(XCtx *c) { c->eax = 1; ret_std(c, 4); }
 /* ---- guest kernel objects ----
  * Real host semaphores and events: a worker that waits on one must actually
  * block, or it runs before the thread that feeds it has been set up. */
-typedef struct { u32 guest; HANDLE host; } KObj;
+typedef struct { u32 guest; HANDLE host; u8 kind; volatile LONG count; } KObj;
 #define KOBJ_MAX 4096
 static KObj g_kobj[KOBJ_MAX];
 static unsigned g_kobj_n;                       /* high-water mark */
 static u32 g_kobj_free[KOBJ_MAX];
 static unsigned g_kobj_nfree;
+
+/* The job pool's own accounting, as the guest sees it: the dispatcher posts
+ * each slot's "go" semaphore and then waits on its "done" semaphore, so a
+ * stall is always one slot whose "done" count never rises. XRC_POOL dumps
+ * this state. */
+static u32 g_last_pool;
+
+static KObj *kobj_by_guest(u32 guest) {
+    for (unsigned i = 0; i < g_kobj_n; i++)
+        if (g_kobj[i].guest == guest && g_kobj[i].host) return &g_kobj[i];
+    return 0;
+}
 
 /* pool entries are created with zero callbacks and filled at submit time; the
  * mapping from their wake semaphore to the entry lets ReleaseSemaphore show
@@ -271,6 +295,8 @@ static u32 kobj_add(HANDLE h) {
     else { fprintf(stderr, "runtime: kernel object table full\n"); return 0; }
     g_kobj[i].guest = 0x00030001u + i;          /* stable for the life of the slot */
     g_kobj[i].host = h;
+    g_kobj[i].kind = 0;
+    g_kobj[i].count = 0;
     return g_kobj[i].guest;
 }
 
@@ -295,22 +321,41 @@ static HANDLE kobj_take(u32 guest) {
     return 0;
 }
 static void imp_CreateSemaphoreA(XCtx *c) {
-    c->eax = kobj_add(CreateSemaphoreA(0, arg_i(c, 1), arg_i(c, 2), 0));
+    LONG init = (LONG)arg_i(c, 1);
+    u32 g = kobj_add(CreateSemaphoreA(0, init, arg_i(c, 2), 0));
+    KObj *o = kobj_by_guest(g);
+    if (o) { o->kind = 1; o->count = init; }
+    c->eax = g;
+    if (getenv("XRC_POOL")) {
+        static unsigned n;
+        if (n++ < 80) fprintf(stderr, "runtime: sem %08x init %u max %u from %08x\n",
+                              g, init, arg_i(c, 2), *(u32 *)(xrc_mem + c->esp));
+    }
     if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: CreateSem(%u, %u) -> %08x\n", arg_i(c, 1), arg_i(c, 2), c->eax); }
     ret_std(c, 16);
 }
 static void imp_ReleaseSemaphore(XCtx *c) {
-    HANDLE h = kobj_find(arg_i(c, 0));
-    if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: ReleaseSem(%08x, %u) host %p\n", arg_i(c, 0), arg_i(c, 1), (void *)h); }
+    u32 gh = arg_i(c, 0), gn = arg_i(c, 1);
+    KObj *o = kobj_by_guest(gh);
+    HANDLE h = o ? o->host : 0;
+    if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: ReleaseSem(%08x, %u) host %p\n", gh, gn, (void *)h); }
+    if (getenv("XRC_POOL")) {
+        static unsigned n;
+        if (n++ < 200) fprintf(stderr, "runtime: rel %08x n %u from %08x\n", gh, gn, *(u32 *)(xrc_mem + c->esp));
+    }
     if (dbg()) for (unsigned i = 0; i < g_pool_n; i++)
-        if (g_pool_sem[i].sem == arg_i(c, 0)) {
+        if (g_pool_sem[i].sem == gh) {
             u32 e = g_pool_sem[i].entry;
             fprintf(stderr, "runtime: pool submit entry %08x +10 %08x +14 %08x +18 %08x +1c %08x ret %08x caller %08x\n",
                     e, *(u32 *)(xrc_mem + e + 0x10), *(u32 *)(xrc_mem + e + 0x14),
                     *(u32 *)(xrc_mem + e + 0x18), *(u32 *)(xrc_mem + e + 0x1c),
                     *(u32 *)(xrc_mem + c->esp), *(u32 *)(xrc_mem + c->esp + 8));
         }
-    if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1;
+    if (h) {
+        LONG prev = 0;
+        c->eax = ReleaseSemaphore(h, gn, &prev) ? 1 : 0;
+        if (c->eax && o && o->kind == 1) InterlockedExchangeAdd(&o->count, (LONG)gn);
+    } else c->eax = 1;
     ret_std(c, 12);
 }
 /* ---- guest threads ----
@@ -325,6 +370,9 @@ typedef struct GThread {
     u32 tid;                                /* the id GetCurrentThreadId reports */
     volatile XCtx *ctx;                     /* for XRC_WATCH: where this thread is */
     volatile u32 last_t, last_esp;          /* last dispatch, survives ExitThread */
+    volatile u32 last_wait;                 /* XRC_POOL: guest handle of its last wait */
+    u32 imp_h16[16];                        /* XRC_POOL: its last imports, oldest first */
+    volatile unsigned imp_n16;
     volatile int alive;
     volatile unsigned trace_n;              /* for the worker trace below */
 } GThread;
@@ -397,7 +445,9 @@ static void imp_SetThreadAffinityMask(XCtx *c) {
 static void imp_WaitForSingleObject(XCtx *c) {
     u32 gh = arg_i(c, 0), ms = arg_i(c, 1);
     GThread *t = thread_by_handle(gh);
-    HANDLE h = t ? t->h : kobj_find(gh);
+    KObj *o = t ? 0 : kobj_by_guest(gh);
+    HANDLE h = t ? t->h : (o ? o->host : 0);
+    if (g_self_thread) g_self_thread->last_wait = gh;
     /* A null or unknown handle is not a finished wait: real Windows reports
      * WAIT_FAILED, and pretending success here lets the caller run on with a
      * job it believes has completed. */
@@ -417,9 +467,16 @@ static void imp_WaitForSingleObject(XCtx *c) {
         }
     }
     c->eax = h ? (u32)WaitForSingleObject(h, ms) : 0xffffffffu;
+    if (o && o->kind == 1 && c->eax == 0) InterlockedDecrement(&o->count);
     ret_std(c, 8);
 }
-static void imp_CreateEventA(XCtx *c) { c->eax = kobj_add(CreateEventA(0, arg_i(c, 1), arg_i(c, 2), 0)); ret_std(c, 16); }
+static void imp_CreateEventA(XCtx *c) {
+    u32 g = kobj_add(CreateEventA(0, arg_i(c, 1), arg_i(c, 2), 0));
+    KObj *o = kobj_by_guest(g);
+    if (o) o->kind = 2;
+    c->eax = g;
+    ret_std(c, 16);
+}
 static void imp_SetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) SetEvent(h); c->eax = 1; ret_std(c, 4); }
 static void imp_ResetEvent(XCtx *c) { HANDLE h = kobj_find(arg_i(c, 0)); if (h) ResetEvent(h); c->eax = 1; ret_std(c, 4); }
 static void imp_WaitForMultipleObjects(XCtx *c) { c->eax = 0; ret_std(c, 12); }
@@ -3393,12 +3450,17 @@ static u32 spawn_guest(u32 start, u32 argp, u32 ptid) {
      * by it. Reporting one constant for all of them makes every join miss. */
     if (ptid) *(u32 *)(xrc_mem + ptid) = t->tid;
     fprintf(stderr, "runtime: thread %08x started at %08x, block %08x -> fn %08x arg %08x\n", t->handle, start, t->arg,*(u32 *)(xrc_mem + t->arg + 8),*(u32 *)(xrc_mem + t->arg + 0xc));
-    if (dbg() && *(u32 *)(xrc_mem + t->arg + 8) == 0xc6beb0u) {
+    if (*(u32 *)(xrc_mem + t->arg + 8) == 0xc6beb0u) {
+        /* The pool worker's argument is its slot; the slot's first field is
+         * the pool object the dispatcher sees in esi. */
         u32 e = *(u32 *)(xrc_mem + t->arg + 0xc);
-        fprintf(stderr, "runtime:   pool entry %08x +10 %08x +14 %08x +18 %08x +1c %08x\n",
-                e, *(u32 *)(xrc_mem + e + 0x10), *(u32 *)(xrc_mem + e + 0x14),
-                *(u32 *)(xrc_mem + e + 0x18), *(u32 *)(xrc_mem + e + 0x1c));
-        if (g_pool_n < 16) {
+        if (e) g_last_pool = *(u32 *)(xrc_mem + e);
+        if (dbg()) {
+            fprintf(stderr, "runtime:   pool entry %08x +10 %08x +14 %08x +18 %08x +1c %08x\n",
+                    e, *(u32 *)(xrc_mem + e + 0x10), *(u32 *)(xrc_mem + e + 0x14),
+                    *(u32 *)(xrc_mem + e + 0x18), *(u32 *)(xrc_mem + e + 0x1c));
+        }
+        if (e && g_pool_n < 16) {
             g_pool_sem[g_pool_n].entry = e;
             g_pool_sem[g_pool_n].sem = *(u32 *)(xrc_mem + e + 8);
             g_pool_n++;
@@ -3753,6 +3815,89 @@ static void imp_exit(XCtx *c) {
 }
 static void imp_free(XCtx *c) { ret_cdecl(c); }
 
+/* XRC_POOL: the job pool as the guest sees it. Each slot owns a "go" and a
+ * "done" semaphore; FUN_00c6be40 posts every go, then waits on every done in
+ * order. A slot whose done count stays 0 while the main thread waits on its
+ * handle is the job that stalls the frame loop, and the slot's thread id names
+ * the worker that should have signalled it. */
+static void dump_pool(void) {
+    /* Every pool the workers belong to: a slot's first field is its pool. */
+    u32 pools[8];
+    unsigned np = 0;
+    for (unsigned k = 0; k < g_thread_count && np < 8; k++) {
+        u32 blk = g_threads[k].arg;
+        if (!blk || *(u32 *)(xrc_mem + blk + 8) != 0xc6beb0u) continue;
+        u32 slot = *(u32 *)(xrc_mem + blk + 0xc);
+        u32 pool = slot ? *(u32 *)(xrc_mem + slot) : 0;
+        if (!pool) continue;
+        unsigned j;
+        for (j = 0; j < np; j++) if (pools[j] == pool) break;
+        if (j == np) pools[np++] = pool;
+    }
+    for (unsigned p = 0; p < np; p++) {
+        u32 pool = pools[p];
+        u32 base = *(u32 *)(xrc_mem + pool);
+        u32 cap = *(u32 *)(xrc_mem + pool + 4);
+        u32 act = *(u32 *)(xrc_mem + pool + 0xc);
+        fprintf(stderr, "runtime: pool %08x base %08x cap %u active %u\n", pool, base, cap, act);
+        for (unsigned i = 0; i < cap && i < 24; i++) {
+            u32 slot = base + i * 0x20;
+            u32 go = *(u32 *)(xrc_mem + slot + 8);
+            u32 dn = *(u32 *)(xrc_mem + slot + 0xc);
+            KObj *a = kobj_by_guest(go), *b = kobj_by_guest(dn);
+            GThread *t = 0;
+            for (unsigned k = 0; k < g_thread_count; k++) {
+                u32 blk = g_threads[k].arg;
+                if (blk && *(u32 *)(xrc_mem + blk + 8) == 0xc6beb0u &&
+                    *(u32 *)(xrc_mem + blk + 0xc) == slot) { t = &g_threads[k]; break; }
+            }
+            const char *ln = "?";
+            if (t && t->last_t >= IMP_BASE && t->last_t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
+                unsigned k = (t->last_t - IMP_BASE) / IMP_STRIDE;
+                if (k < imp_count) ln = imp_name[k];
+            }
+            fprintf(stderr, "runtime:   slot %2u %s go %08x(%ld) done %08x(%ld) worker %08x last %s\n",
+                    i, i < act ? "*" : " ", go, a ? a->count : -1L, dn, b ? b->count : -1L,
+                    t ? t->tid : 0, ln);
+            if (t && t->last_esp) {
+                fprintf(stderr, "runtime:      wait %08x chain:", t->last_wait);
+                unsigned shown = 0;
+                for (u32 sp = t->last_esp; sp < t->last_esp + 0x80 && shown < 8; sp += 4) {
+                    u32 v = *(u32 *)(xrc_mem + sp);
+                    if (v >= 0x00401000u && v < 0x00d9b900u) {
+                        fprintf(stderr, " %08x", fn_start_of(v));
+                        shown++;
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+    /* The stage threads: the semaphores above 0x30018 belong to the job
+     * objects, and each partner should answer the job's wait. */
+    for (unsigned k = 0; k < g_thread_count; k++) {
+        GThread *t = &g_threads[k];
+        if (!t->alive || t->last_wait < 0x00030019u || t->last_wait > 0x0003002eu) continue;
+        fprintf(stderr, "runtime: stage thread %08x wait %08x chain:", t->tid, t->last_wait);
+        unsigned shown = 0;
+        for (u32 sp = t->last_esp; sp < t->last_esp + 0x100 && shown < 8; sp += 4) {
+            u32 v = *(u32 *)(xrc_mem + sp);
+            if (v >= 0x00401000u && v < 0x00d9b900u) {
+                fprintf(stderr, " %08x", fn_start_of(v));
+                shown++;
+            }
+        }
+        fprintf(stderr, "\n");
+        unsigned n16 = t->imp_n16 < 16 ? t->imp_n16 : 16, end = t->imp_n16;
+        fprintf(stderr, "runtime:       imports:");
+        for (unsigned j = 0; j < n16; j++) {
+            unsigned ix = t->imp_h16[(end - n16 + j) % 16];
+            fprintf(stderr, " %s", ix < imp_count ? imp_name[ix] : "?");
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 /* ---- progress watchdog (XRC_WATCH=1) ----
  * Guest code that spins never reaches an import, and the translated functions
  * do not report an eip, so the order in which imports were first reached is the
@@ -3815,9 +3960,13 @@ static DWORD WINAPI watchdog(LPVOID p) {
                 }
             }
             if (g_main_hi) {
+                /* Snapshot the counter: the main thread keeps dispatching while
+                 * this prints, and chasing a moving bound makes one tick run for
+                 * as long as the guest is busy. */
+                unsigned end = g_main_hi;
+                unsigned start = end > 12 ? end - 12 : 0;
                 fprintf(stderr, "runtime:   main calls:");
-                unsigned start = g_main_hi > 12 ? g_main_hi - 12 : 0;
-                for (unsigned k = start; k < g_main_hi; k++) {
+                for (unsigned k = start; k < end; k++) {
                     u32 t = g_main_hist[k % 32];
                     if (t >= IMP_BASE && t < IMP_BASE + IMP_MAX * IMP_STRIDE) {
                         unsigned ix = (t - IMP_BASE) / IMP_STRIDE;
@@ -3830,7 +3979,7 @@ static DWORD WINAPI watchdog(LPVOID p) {
             for (u32 sp = c->esp; sp < c->esp + 0x200 && shown < 8; sp += 4) {
                 u32 v = *(u32 *)(xrc_mem + sp);
                 if (v >= 0x00401000u && v < 0x00d9b900u) {
-                    fprintf(stderr, "runtime:     stack %08x: %08x\n", sp, v);
+                    fprintf(stderr, "runtime:     stack %08x: %08x in %08x\n", sp, v, fn_start_of(v));
                     shown++;
                 }
             }
@@ -3843,10 +3992,11 @@ static DWORD WINAPI watchdog(LPVOID p) {
                     if (k < imp_count) ln = imp_name[k];
                     ra = *(u32 *)(xrc_mem + g->last_esp);
                 }
-                fprintf(stderr, "runtime:   thread %08x start %08x alive %d last %08x (%s, ret %08x) esp %08x\n",
-                        g->tid, g->start, g->alive, g->last_t, ln, ra, g->last_esp);
+                fprintf(stderr, "runtime:   thread %08x start %08x alive %d last %08x (%s, ret %08x) esp %08x wait %08x\n",
+                        g->tid, g->start, g->alive, g->last_t, ln, ra, g->last_esp, g->last_wait);
             }
         }
+        if (getenv("XRC_POOL")) dump_pool();
         fflush(stderr);
     }
     return 0;
@@ -4681,6 +4831,9 @@ void xrc_dispatch(XCtx *c, u32 t) {
             imp_ring[imp_ring_n % 4096].idx = i; imp_ring[imp_ring_n % 4096].ret = c->eax; imp_ring_n++;
             if (i < IMP_MAX) imp_hist[i]++;
             if (!imp_seen[i]) { imp_seen[i] = 1; imp_first[imp_nfirst++] = i; }
+            if (g_self_thread) {
+                g_self_thread->imp_h16[g_self_thread->imp_n16++ % 16] = i;
+            }
             return;
         }
         if (i < imp_count) {
@@ -5000,7 +5153,7 @@ int main(int argc, char **argv) {
 
     XFn f = translation_of(entry);
     if (!f) die("no translation of the entry point %08x", entry);
-    if (getenv("XRC_WATCH")) CreateThread(0, 0, watchdog, 0, 0, 0);
+    if (getenv("XRC_WATCH") || getenv("XRC_POOL")) CreateThread(0, 0, watchdog, 0, 0, 0);
     g_main_ctx = &c;
     if (getenv("XRC_STUBINFO")) {
         unsigned i = (0xfe000370u - VTB_BASE) / VTB_STRIDE;
