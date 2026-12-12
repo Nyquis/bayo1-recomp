@@ -1948,30 +1948,38 @@ static void dev_method(XCtx *c) {
                     fprintf(stderr, "runtime: %s -> %08x\n", dev_names[slot], c->eax);
             }
             if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "DrawPrimitive")) {
-                static unsigned dn;
-                if (dn++ < 10) {
-                    IDirect3DVertexShader9 *vs = 0; IDirect3DPixelShader9 *ps = 0;
-                    IDirect3DBaseTexture9 *tx = 0; IDirect3DVertexBuffer9 *vb = 0;
-                    UINT off = 0, stride = 0;
-                    d->lpVtbl->GetVertexShader(d, &vs);
-                    d->lpVtbl->GetPixelShader(d, &ps);
-                    d->lpVtbl->GetTexture(d, 0, &tx);
-                    d->lpVtbl->GetStreamSource(d, 0, &vb, &off, &stride);
-                    fprintf(stderr, "runtime: DrawPrimitive type %u start %u count %u | vs %p ps %p tex %p | vb %p off %u stride %u\n",
-                            DARG(0), DARG(1), DARG(2), (void *)vs, (void *)ps, (void *)tx, (void *)vb, off, stride);
-                    if (vs) vs->lpVtbl->Release(vs);
-                    if (ps) ps->lpVtbl->Release(ps);
-                    if (tx) tx->lpVtbl->Release(tx);
-                    if (vb) vb->lpVtbl->Release(vb);
+                IDirect3DVertexShader9 *vs = 0; IDirect3DPixelShader9 *ps = 0;
+                IDirect3DBaseTexture9 *tx = 0; IDirect3DVertexBuffer9 *vb = 0;
+                UINT off = 0, stride = 0;
+                d->lpVtbl->GetVertexShader(d, &vs);
+                d->lpVtbl->GetPixelShader(d, &ps);
+                d->lpVtbl->GetTexture(d, 0, &tx);
+                d->lpVtbl->GetStreamSource(d, 0, &vb, &off, &stride);
+                /* One line per distinct draw shape, not the first ten identical
+                 * ones: the shape is what says whether a scene is submitted. */
+                u32 sig = (DARG(0) & 0xff) | ((DARG(2) & 0xffff) << 8) | (tx ? 0x80000000u : 0) | (stride << 24);
+                static u32 seen[16];
+                static unsigned nseen;
+                unsigned k;
+                for (k = 0; k < nseen; k++) if (seen[k] == sig) break;
+                if (k == nseen && nseen < 16) {
+                    seen[nseen++] = sig;
+                    fprintf(stderr, "runtime: draw shape type %u count %u tex %u stride %u (first seen)\n",
+                            DARG(0), DARG(2), tx ? 1 : 0, stride);
                 }
+                if (vs) vs->lpVtbl->Release(vs);
+                if (ps) ps->lpVtbl->Release(ps);
+                if (tx) tx->lpVtbl->Release(tx);
+                if (vb) vb->lpVtbl->Release(vb);
             }
             if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "SetTexture")) {
                 static unsigned tn;
                 if (tn++ < 12) {
                     u32 gt = DARG(1);
                     D3DEntry *te = gt ? d3d_find(gt) : 0;
-                    fprintf(stderr, "runtime: SetTexture stage %u guest %08x host %p kind %u\n",
-                            DARG(0), gt, te ? te->host : 0, te ? te->kind : 0);
+                    fprintf(stderr, "runtime: SetTexture stage %u guest %08x host %p kind %u from %08x in %08x\n",
+                            DARG(0), gt, te ? te->host : 0, te ? te->kind : 0,
+                            *(u32 *)(xrc_mem + c->esp), fn_start_of(*(u32 *)(xrc_mem + c->esp)));
                 }
             }
             if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "SetViewport")) {
@@ -3130,6 +3138,8 @@ static HANDLE fh_take(u32 g) {    EnterCriticalSection(&g_cs_lock);
 
 static const char *gp(XCtx *c, int i) { return (const char *)(xrc_mem + arg_i(c, i)); }
 
+static HANDLE g_movie_h;                    /* the .sfd file the player has open */
+
 static void imp_CreateFileA(XCtx *c) {
     const char *path = gp(c, 0);
     HANDLE h = CreateFileA(path, arg_i(c, 1), arg_i(c, 2), 0, arg_i(c, 4), arg_i(c, 5), 0);
@@ -3143,7 +3153,25 @@ static void imp_CreateFileA(XCtx *c) {
         fprintf(stderr, "runtime: save probe \"%s\" want %08x disp %u -> %s (%lu)\n",
                 path, arg_i(c, 1), arg_i(c, 4), h == INVALID_HANDLE_VALUE ? "fail" : "ok",
                 h == INVALID_HANDLE_VALUE ? (unsigned long)GetLastError() : 0UL);
+    /* A movie is the difference between the title screen and a black window. */
+    {
+        const char *sfd = path;
+        while (*sfd) {
+            if (sfd[0] == '.' && (sfd[1] | 0x20) == 's' && (sfd[2] | 0x20) == 'f' && (sfd[3] | 0x20) == 'd') {
+                fprintf(stderr, "runtime: movie open \"%s\" -> %s (%lu)\n", path,
+                        h == INVALID_HANDLE_VALUE ? "fail" : "ok",
+                        h == INVALID_HANDLE_VALUE ? (unsigned long)GetLastError() : 0UL);
+                if (h != INVALID_HANDLE_VALUE) g_movie_h = h;
+                break;
+            }
+            sfd++;
+        }
+    }
     if (h == INVALID_HANDLE_VALUE) g_last_error = (u32)GetLastError();
+    if (arg_i(c, 5) & 0x40000000u) {
+        static unsigned an;
+        if (an++ < 8) fprintf(stderr, "runtime: async file \"%s\" flags %08x\n", path, arg_i(c, 5));
+    }
     c->eax = fh_add(h);
     ret_std(c, 28);
 }
@@ -3151,8 +3179,20 @@ static void imp_CreateFileA(XCtx *c) {
 static void imp_ReadFile(XCtx *c) {
     HANDLE h = fh_get(arg_i(c, 0));
     DWORD got = 0;
-    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pgot = arg_i(c, 3);
+    u32 buf = arg_i(c, 1), n = arg_i(c, 2), pgot = arg_i(c, 3), ov = arg_i(c, 4);
     if (!h) { c->eax = 0; if (pgot) *(u32 *)(xrc_mem + pgot) = 0; g_last_error = 6; ret_std(c, 20); return; }
+    if (g_movie_h && h == g_movie_h) {
+        static unsigned mn;
+        if (mn < 60 || (mn % 200) == 0)
+            fprintf(stderr, "runtime: movie read %u len %u pos %lu\n", mn, n,
+                    (unsigned long)SetFilePointer(h, 0, 0, FILE_CURRENT));
+        mn++;
+    }
+    if (ov) {
+        static unsigned on;
+        if (on++ < 8) fprintf(stderr, "runtime: overlapped ReadFile ov %08x off %llu len %u (ignored)\n",
+                              ov, (unsigned long long)*(u64 *)(xrc_mem + ov + 8), n);
+    }
     c->eax = ReadFile(h, xrc_mem + buf, n, &got, 0) ? 1 : 0;
     if (!c->eax) g_last_error = (u32)GetLastError();
     if (pgot) *(u32 *)(xrc_mem + pgot) = got;
@@ -3582,6 +3622,7 @@ static void imp__beginthread(XCtx *c) {
  * dispatch of this thread's context simply stops. */
 static void imp__endthreadex(XCtx *c) {
     fprintf(stderr, "runtime: _endthreadex(%u) from %08x\n", arg_i(c, 0), *(u32 *)(xrc_mem + c->esp));
+    if (g_self_thread) g_self_thread->alive = 0;
     ExitThread(arg_i(c, 0));
 }
 static void imp__endthread(XCtx *c) {
@@ -4009,6 +4050,20 @@ static void dump_pool(void) {
     }
 }
 
+/* Game-state landmarks, addresses verified by the Scarborough project
+ * (GPL-3.0): the scene manager and its state, the options state machine, the
+ * system flag word and the save-manager busy flag. Read-only probes. */
+static void dump_state(void) {
+    u32 scene = *(u32 *)(xrc_mem + 0x00ef5a50u);
+    u32 opt = *(u32 *)(xrc_mem + 0x00f3e88cu);
+    u32 sys = *(u32 *)(xrc_mem + 0x0051ade24u);
+    u32 busy = *(u32 *)(xrc_mem + 0x005bb1ac8u);
+    fprintf(stderr, "runtime: state scene %08x", scene);
+    if (scene >= 0x00400000u && scene < 0x7f000000u)
+        fprintf(stderr, " scene+20 %u", *(u32 *)(xrc_mem + scene + 0x20));
+    fprintf(stderr, " options %u sys %08x savebusy %u\n", opt, sys, busy);
+}
+
 /* ---- progress watchdog (XRC_WATCH=1) ----
  * Guest code that spins never reaches an import, and the translated functions
  * do not report an eip, so the order in which imports were first reached is the
@@ -4066,7 +4121,10 @@ static DWORD WINAPI watchdog(LPVOID p) {
                     if (!strcmp(nm, "Present") || !strcmp(nm, "PresentEx") || !strcmp(nm, "EndScene") ||
                         !strcmp(nm, "BeginScene") || !strcmp(nm, "DrawIndexedPrimitive") ||
                         !strcmp(nm, "DrawPrimitive") || !strcmp(nm, "DrawIndexedPrimitiveUP") ||
-                        !strcmp(nm, "DrawPrimitiveUP"))
+                        !strcmp(nm, "DrawPrimitiveUP") || !strcmp(nm, "CreateTexture") ||
+                        !strcmp(nm, "SetTexture") || !strcmp(nm, "SetStreamSource") ||
+                        !strcmp(nm, "SetIndices") || !strcmp(nm, "SetFVF") ||
+                        !strcmp(nm, "SetVertexDeclaration") || !strcmp(nm, "Clear"))
                         fprintf(stderr, "runtime:   total %-22s %u\n", nm, g_dev_slot_n[s]);
                 }
             }
@@ -4108,6 +4166,7 @@ static DWORD WINAPI watchdog(LPVOID p) {
             }
         }
         if (getenv("XRC_POOL")) dump_pool();
+        dump_state();
         fflush(stderr);
     }
     return 0;
