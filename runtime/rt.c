@@ -257,6 +257,12 @@ static unsigned g_kobj_n;                       /* high-water mark */
 static u32 g_kobj_free[KOBJ_MAX];
 static unsigned g_kobj_nfree;
 
+/* pool entries are created with zero callbacks and filled at submit time; the
+ * mapping from their wake semaphore to the entry lets ReleaseSemaphore show
+ * what the submitter had filled by then. */
+static struct { u32 sem, entry; } g_pool_sem[16];
+static unsigned g_pool_n;
+
 static u32 kobj_add(HANDLE h) {
     if (!h) return 0;
     unsigned i;
@@ -296,6 +302,14 @@ static void imp_CreateSemaphoreA(XCtx *c) {
 static void imp_ReleaseSemaphore(XCtx *c) {
     HANDLE h = kobj_find(arg_i(c, 0));
     if (getenv("XRC_WATCH")) { static unsigned n; if (n++ < 80) fprintf(stderr, "runtime: ReleaseSem(%08x, %u) host %p\n", arg_i(c, 0), arg_i(c, 1), (void *)h); }
+    if (dbg()) for (unsigned i = 0; i < g_pool_n; i++)
+        if (g_pool_sem[i].sem == arg_i(c, 0)) {
+            u32 e = g_pool_sem[i].entry;
+            fprintf(stderr, "runtime: pool submit entry %08x +10 %08x +14 %08x +18 %08x +1c %08x ret %08x caller %08x\n",
+                    e, *(u32 *)(xrc_mem + e + 0x10), *(u32 *)(xrc_mem + e + 0x14),
+                    *(u32 *)(xrc_mem + e + 0x18), *(u32 *)(xrc_mem + e + 0x1c),
+                    *(u32 *)(xrc_mem + c->esp), *(u32 *)(xrc_mem + c->esp + 8));
+        }
     if (h) { LONG prev = 0; c->eax = ReleaseSemaphore(h, arg_i(c, 1), &prev) ? 1 : 0; } else c->eax = 1;
     ret_std(c, 12);
 }
@@ -3289,6 +3303,17 @@ static u32 spawn_guest(u32 start, u32 argp, u32 ptid) {
      * by it. Reporting one constant for all of them makes every join miss. */
     if (ptid) *(u32 *)(xrc_mem + ptid) = t->tid;
     fprintf(stderr, "runtime: thread %08x started at %08x, block %08x -> fn %08x arg %08x\n", t->handle, start, t->arg,*(u32 *)(xrc_mem + t->arg + 8),*(u32 *)(xrc_mem + t->arg + 0xc));
+    if (dbg() && *(u32 *)(xrc_mem + t->arg + 8) == 0xc6beb0u) {
+        u32 e = *(u32 *)(xrc_mem + t->arg + 0xc);
+        fprintf(stderr, "runtime:   pool entry %08x +10 %08x +14 %08x +18 %08x +1c %08x\n",
+                e, *(u32 *)(xrc_mem + e + 0x10), *(u32 *)(xrc_mem + e + 0x14),
+                *(u32 *)(xrc_mem + e + 0x18), *(u32 *)(xrc_mem + e + 0x1c));
+        if (g_pool_n < 16) {
+            g_pool_sem[g_pool_n].entry = e;
+            g_pool_sem[g_pool_n].sem = *(u32 *)(xrc_mem + e + 8);
+            g_pool_n++;
+        }
+    }
     return t->handle;
 }
 
