@@ -496,6 +496,8 @@ static void ensure_window(void) {
     if (g_hwnd) {
         ShowWindow(g_hwnd, SW_SHOW);
         /* A window that is never activated never starts a game's frame work. */
+        SetForegroundWindow(g_hwnd);
+        PostMessageW(g_hwnd, WM_ACTIVATEAPP, 1 /* TRUE */, 0);
         PostMessageW(g_hwnd, WM_ACTIVATE, 1 /* WA_ACTIVE */, 0);
         PostMessageW(g_hwnd, WM_SETFOCUS, 0, 0);
         PostMessageW(g_hwnd, WM_PAINT, 0, 0);
@@ -749,6 +751,30 @@ static const GUID k_iid_dev9    = {0xd0223b96, 0xbf7a, 0x43fd, {0x92,0xbd,0xa4,0
 static const GUID k_iid_dev9ex  = {0xb18b10ce, 0x2649, 0x405a, {0x87,0x0f,0x95,0xf7,0x77,0xd4,0x31,0x3a}};
 static const GUID k_iid_query   = {0xd9771460, 0xa695, 0x4bb3, {0x92,0x7f,0x1c,0x9d,0x07,0xe5,0x16,0x08}};
 
+/* XRC_WINDOWED=1 (or WxH): force a windowed back buffer of that size, so the
+ * game does not take over the desktop while it is being brought up. The game
+ * picks the largest adapter mode, so the adapter queries below are capped to
+ * the same size: the projection and viewport then match the back buffer
+ * instead of being a crop of a 3440x1440 surface. */
+static int xrc_windowed(unsigned *w, unsigned *h) {
+    static int on = -1;
+    static unsigned ww, hh;
+    if (on < 0) {
+        const char *e = getenv("XRC_WINDOWED");
+        on = 0; ww = 1280; hh = 720;
+        if (e && *e) {
+            on = 1;
+            unsigned a = 0, b = 0;
+            if (sscanf(e, "%ux%u", &a, &b) == 2 && a >= 320 && a <= 7680 && b >= 200 && b <= 4320) {
+                ww = a; hh = b;
+            }
+        }
+    }
+    if (w) *w = ww;
+    if (h) *h = hh;
+    return on;
+}
+
 /* The guest's D3DPRESENT_PARAMETERS: the same 15 fields, but hDeviceWindow is
  * one dword, so everything after it is 4 bytes earlier than on the host. */
 static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
@@ -797,6 +823,17 @@ static void pp_from_guest(D3DPRESENT_PARAMETERS *pp, u32 g) {
           fprintf(stderr, "runtime: window %p IsWindow %d class %s client %ldx%ld visible %d\n",
                   (void *)pp->hDeviceWindow, IsWindow(pp->hDeviceWindow), cls,
                   cr.right - cr.left, cr.bottom - cr.top, IsWindowVisible(pp->hDeviceWindow)); }
+    }
+    {
+        unsigned w, h;
+        if (xrc_windowed(&w, &h)) {
+            pp->Windowed = TRUE;
+            pp->BackBufferWidth = w;
+            pp->BackBufferHeight = h;
+            pp->FullScreen_RefreshRateInHz = 0;
+            static unsigned n;
+            if (n++ < 4) fprintf(stderr, "runtime: XRC_WINDOWED -> %ux%u windowed\n", w, h);
+        }
     }
 }
 
@@ -1262,7 +1299,11 @@ static void d3d9_method(XCtx *c) {
         D3DDISPLAYMODE m;
         memset(&m, 0, sizeof m);
         hr = h->lpVtbl->EnumAdapterModes(h, (UINT)DARG(0), (D3DFORMAT)DARG(1), (UINT)DARG(2), &m);
-        if (SUCCEEDED(hr) && DARG(3)) memcpy(xrc_mem + DARG(3), &m, sizeof m);
+        if (SUCCEEDED(hr)) {
+            unsigned w, hh2;
+            if (xrc_windowed(&w, &hh2)) { m.Width = w; m.Height = hh2; m.RefreshRate = 0; }
+            if (DARG(3)) memcpy(xrc_mem + DARG(3), &m, sizeof m);
+        }
         c->eax = (u32)hr; ret_std(c, 20);
         break;
     }
@@ -1270,7 +1311,11 @@ static void d3d9_method(XCtx *c) {
         D3DDISPLAYMODE m;
         memset(&m, 0, sizeof m);
         hr = h->lpVtbl->GetAdapterDisplayMode(h, (UINT)DARG(0), &m);
-        if (SUCCEEDED(hr) && DARG(1)) memcpy(xrc_mem + DARG(1), &m, sizeof m);
+        if (SUCCEEDED(hr)) {
+            unsigned w, hh2;
+            if (xrc_windowed(&w, &hh2)) { m.Width = w; m.Height = hh2; m.RefreshRate = 0; }
+            if (DARG(1)) memcpy(xrc_mem + DARG(1), &m, sizeof m);
+        }
         c->eax = (u32)hr; ret_std(c, 12);
         break;
     }
@@ -1345,7 +1390,8 @@ static void d3d9_method(XCtx *c) {
                 DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 4) : 0,
                 DARG(4) ? *(u32 *)(xrc_mem + DARG(4) + 0x20) : 0);
         hr = h->lpVtbl->CreateDeviceEx(h, (UINT)DARG(0), (D3DDEVTYPE)DARG(1), d3d_hwnd(DARG(2)),
-                                       (DWORD)DARG(3), &pp, DARG(5) ? &mode : 0, &dev);
+                                       (DWORD)DARG(3), &pp,
+                                       (DARG(5) && !xrc_windowed(0, 0)) ? &mode : 0, &dev);
         fprintf(stderr, "runtime: IDirect3D9Ex::CreateDeviceEx -> %08x (host device %p)\n", (unsigned)hr, (void *)dev);
         if (SUCCEEDED(hr)) {
             if (DARG(6)) *(u32 *)(xrc_mem + DARG(6)) = d3d_wrap(D3DK_DEV, dev, g_vt_device);
@@ -1698,6 +1744,41 @@ static void dev_method(XCtx *c) {
                 if ((!strcmp(dev_names[slot], "StretchRect") && sn++ < 8) ||
                     (!strcmp(dev_names[slot], "GetBackBuffer") && gn++ < 8))
                     fprintf(stderr, "runtime: %s -> %08x\n", dev_names[slot], c->eax);
+            }
+            if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "DrawPrimitive")) {
+                static unsigned dn;
+                if (dn++ < 10) {
+                    IDirect3DVertexShader9 *vs = 0; IDirect3DPixelShader9 *ps = 0;
+                    IDirect3DBaseTexture9 *tx = 0; IDirect3DVertexBuffer9 *vb = 0;
+                    UINT off = 0, stride = 0;
+                    d->lpVtbl->GetVertexShader(d, &vs);
+                    d->lpVtbl->GetPixelShader(d, &ps);
+                    d->lpVtbl->GetTexture(d, 0, &tx);
+                    d->lpVtbl->GetStreamSource(d, 0, &vb, &off, &stride);
+                    fprintf(stderr, "runtime: DrawPrimitive type %u start %u count %u | vs %p ps %p tex %p | vb %p off %u stride %u\n",
+                            DARG(0), DARG(1), DARG(2), (void *)vs, (void *)ps, (void *)tx, (void *)vb, off, stride);
+                    if (vs) vs->lpVtbl->Release(vs);
+                    if (ps) ps->lpVtbl->Release(ps);
+                    if (tx) tx->lpVtbl->Release(tx);
+                    if (vb) vb->lpVtbl->Release(vb);
+                }
+            }
+            if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "SetTexture")) {
+                static unsigned tn;
+                if (tn++ < 12) {
+                    u32 gt = DARG(1);
+                    D3DEntry *te = gt ? d3d_find(gt) : 0;
+                    fprintf(stderr, "runtime: SetTexture stage %u guest %08x host %p kind %u\n",
+                            DARG(0), gt, te ? te->host : 0, te ? te->kind : 0);
+                }
+            }
+            if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "SetViewport")) {
+                static unsigned vn;
+                u32 vp = DARG(0);
+                if (vn++ < 4 && vp)
+                    fprintf(stderr, "runtime: SetViewport %u,%u %ux%u\n",
+                            *(u32 *)(xrc_mem + vp), *(u32 *)(xrc_mem + vp + 4),
+                            *(u32 *)(xrc_mem + vp + 8), *(u32 *)(xrc_mem + vp + 12));
             }
             ret_std(c, 4 * (1 + dev_args[slot]));
             break;
@@ -2199,6 +2280,30 @@ static void imp_D3DXCreateTextureFromFileInMemoryEx(XCtx *c) {
     }
     static unsigned n;
     if (n++ < 6) fprintf(stderr, "runtime: D3DXCreateTextureFromFileInMemoryEx(%u bytes) -> %08x\n", arg_i(c, 2), (unsigned)hr);
+    if (SUCCEEDED(hr) && t && getenv("XRC_DUMPTEX")) {
+        static unsigned tn;
+        char self[MAX_PATH], path[MAX_PATH];
+        GetModuleFileNameA(0, self, sizeof self);
+        char *sl = strrchr(self, '\\');
+        if (sl) *sl = 0;
+        /* Save the encoded source, not the texture: a DEFAULT-pool texture
+         * cannot be read back by D3DXSaveTextureToFile. */
+        u32 sp = arg_i(c, 1), sn = arg_i(c, 2);
+        if (sp && sn) {
+            snprintf(path, sizeof path, "%s\\src_%u.bin", self, tn);
+            FILE *f = fopen(path, "wb");
+            if (f) { fwrite(xrc_mem + sp, 1, sn, f); fclose(f); fprintf(stderr, "runtime: saved %s (%u bytes)\n", path, sn); }
+        }
+        typedef HRESULT (WINAPI *save_t)(const char *, D3DXIMAGE_FILEFORMAT, IDirect3DBaseTexture9 *, const PALETTEENTRY *);
+        static save_t sf;
+        if (!sf) sf = (save_t)d3dx_proc("D3DXSaveTextureToFileA");
+        snprintf(path, sizeof path, "%s\\tex_%u.png", self, tn);
+        if (sf) {
+            HRESULT sr = sf(path, D3DXIFF_PNG, (IDirect3DBaseTexture9 *)t, 0);
+            if (sr == 0) fprintf(stderr, "runtime: dumped %s\n", path);
+        }
+        tn++;
+    }
     if (SUCCEEDED(hr) && arg_i(c, 14)) WRAP_OUT(arg_i(c, 14), t, IF_TEX);
     c->eax = (u32)hr;
     ret_std(c, 60);
@@ -2767,9 +2872,16 @@ static const char *gp(XCtx *c, int i) { return (const char *)(xrc_mem + arg_i(c,
 static void imp_CreateFileA(XCtx *c) {
     const char *path = gp(c, 0);
     HANDLE h = CreateFileA(path, arg_i(c, 1), arg_i(c, 2), 0, arg_i(c, 4), arg_i(c, 5), 0);
-    static unsigned n; if (dbg() && n++ < 24) fprintf(stderr, "runtime: CreateFileA \"%s\" want %08x share %08x disp %u -> %s (%lu)\n",
+    static unsigned n;
+    if (dbg() && n++ < 24) fprintf(stderr, "runtime: CreateFileA \"%s\" want %08x share %08x disp %u -> %s (%lu)\n",
         path, arg_i(c, 1), arg_i(c, 2), arg_i(c, 4), h == INVALID_HANDLE_VALUE ? "fail" : "ok",
         h == INVALID_HANDLE_VALUE ? (unsigned long)GetLastError() : 0UL);
+    /* save-data probes are the interesting ones when the game sits on a black
+     * screen; log every one, not just the first 24 file opens. */
+    if (strstr(path, "system_data") || strstr(path, "data99"))
+        fprintf(stderr, "runtime: save probe \"%s\" want %08x disp %u -> %s (%lu)\n",
+                path, arg_i(c, 1), arg_i(c, 4), h == INVALID_HANDLE_VALUE ? "fail" : "ok",
+                h == INVALID_HANDLE_VALUE ? (unsigned long)GetLastError() : 0UL);
     if (h == INVALID_HANDLE_VALUE) g_last_error = (u32)GetLastError();
     c->eax = fh_add(h);
     ret_std(c, 28);
