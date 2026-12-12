@@ -1485,45 +1485,73 @@ static void d3d9_method(XCtx *c) {
  * exactly what the runtime handed to the swap chain. */
 static void dump_backbuffer(IDirect3DDevice9Ex *d, unsigned idx) {
     IDirect3DSurface9 *rt = 0, *sys = 0;
-    if (FAILED(d->lpVtbl->GetRenderTarget(d, 0, &rt)) || !rt) return;
-    D3DSURFACE_DESC dd;
-    if (FAILED(rt->lpVtbl->GetDesc(rt, &dd))) { rt->lpVtbl->Release(rt); return; }
-    if (FAILED(d->lpVtbl->CreateOffscreenPlainSurface(d, dd.Width, dd.Height, dd.Format,
-                                                      D3DPOOL_SYSTEMMEM, &sys, 0)) || !sys) {
-        rt->lpVtbl->Release(rt); return;
+    HRESULT hr = d->lpVtbl->GetRenderTarget(d, 0, &rt);
+    if (FAILED(hr) || !rt) {
+        fprintf(stderr, "runtime: dump %u: GetRenderTarget %08x\n", idx, (unsigned)hr);
+        if (rt) rt->lpVtbl->Release(rt);
+        return;
     }
-    if (SUCCEEDED(d->lpVtbl->GetRenderTargetData(d, rt, sys))) {
-        D3DLOCKED_RECT lr;
-        if (SUCCEEDED(sys->lpVtbl->LockRect(sys, &lr, 0, D3DLOCK_READONLY))) {
-            char self[MAX_PATH], path[MAX_PATH];
-            GetModuleFileNameA(0, self, sizeof self);
-            char *s = strrchr(self, '\\');
-            if (s) *s = 0;
-            snprintf(path, sizeof path, "%s\\frame_%u.bmp", self, idx);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                unsigned w = dd.Width, h = dd.Height, datasz = w * h * 4, filesz = 54 + datasz, off = 54, hs = 40;
-                unsigned char hdr[54];
-                memset(hdr, 0, sizeof hdr);
-                hdr[0] = 'B'; hdr[1] = 'M';
-                memcpy(hdr + 2, &filesz, 4); memcpy(hdr + 10, &off, 4); memcpy(hdr + 14, &hs, 4);
-                memcpy(hdr + 18, &w, 4); memcpy(hdr + 22, &h, 4);
-                unsigned short one = 1, bpp = 32;
-                memcpy(hdr + 26, &one, 2); memcpy(hdr + 28, &bpp, 2); memcpy(hdr + 34, &datasz, 4);
-                fwrite(hdr, 1, 54, f);
-                for (unsigned y = h; y-- > 0; ) {
-                    unsigned char *row = (unsigned char *)lr.pBits + y * lr.Pitch;
-                    for (unsigned x = 0; x < w; x++) {
-                        unsigned char px[4] = { row[x*4], row[x*4+1], row[x*4+2], 0 };
-                        fwrite(px, 1, 4, f);
-                    }
+    D3DSURFACE_DESC dd;
+    hr = rt->lpVtbl->GetDesc(rt, &dd);
+    if (FAILED(hr)) {
+        fprintf(stderr, "runtime: dump %u: GetDesc %08x\n", idx, (unsigned)hr);
+        rt->lpVtbl->Release(rt);
+        return;
+    }
+    hr = d->lpVtbl->CreateOffscreenPlainSurface(d, dd.Width, dd.Height, dd.Format,
+                                                D3DPOOL_SYSTEMMEM, &sys, 0);
+    if (FAILED(hr) || !sys) {
+        fprintf(stderr, "runtime: dump %u: CreateOffscreenPlainSurface(%ux%u fmt %u) %08x\n",
+                idx, dd.Width, dd.Height, (unsigned)dd.Format, (unsigned)hr);
+        rt->lpVtbl->Release(rt);
+        return;
+    }
+    hr = d->lpVtbl->GetRenderTargetData(d, rt, sys);
+    if (FAILED(hr)) {
+        fprintf(stderr, "runtime: dump %u: GetRenderTargetData %08x\n", idx, (unsigned)hr);
+        sys->lpVtbl->Release(sys);
+        rt->lpVtbl->Release(rt);
+        return;
+    }
+    D3DLOCKED_RECT lr;
+    hr = sys->lpVtbl->LockRect(sys, &lr, 0, D3DLOCK_READONLY);
+    if (FAILED(hr)) {
+        fprintf(stderr, "runtime: dump %u: LockRect %08x\n", idx, (unsigned)hr);
+        sys->lpVtbl->Release(sys);
+        rt->lpVtbl->Release(rt);
+        return;
+    }
+    {
+        char self[MAX_PATH], path[MAX_PATH];
+        GetModuleFileNameA(0, self, sizeof self);
+        char *s = strrchr(self, '\\');
+        if (s) *s = 0;
+        snprintf(path, sizeof path, "%s\\frame_%u.bmp", self, idx);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            unsigned w = dd.Width, h = dd.Height, datasz = w * h * 4, filesz = 54 + datasz, off = 54, hs = 40;
+            unsigned char hdr[54];
+            memset(hdr, 0, sizeof hdr);
+            hdr[0] = 'B'; hdr[1] = 'M';
+            memcpy(hdr + 2, &filesz, 4); memcpy(hdr + 10, &off, 4); memcpy(hdr + 14, &hs, 4);
+            memcpy(hdr + 18, &w, 4); memcpy(hdr + 22, &h, 4);
+            unsigned short one = 1, bpp = 32;
+            memcpy(hdr + 26, &one, 2); memcpy(hdr + 28, &bpp, 2); memcpy(hdr + 34, &datasz, 4);
+            fwrite(hdr, 1, 54, f);
+            for (unsigned y = h; y-- > 0; ) {
+                unsigned char *row = (unsigned char *)lr.pBits + y * lr.Pitch;
+                for (unsigned x = 0; x < w; x++) {
+                    unsigned char px[4] = { row[x*4], row[x*4+1], row[x*4+2], 0 };
+                    fwrite(px, 1, 4, f);
                 }
-                fclose(f);
-                fprintf(stderr, "runtime: dumped %s (%ux%u fmt %u)\n", path, w, h, (unsigned)dd.Format);
             }
-            sys->lpVtbl->UnlockRect(sys);
+            fclose(f);
+            fprintf(stderr, "runtime: dumped %s (%ux%u fmt %u)\n", path, w, h, (unsigned)dd.Format);
+        } else {
+            fprintf(stderr, "runtime: dump %u: cannot write %s\n", idx, path);
         }
     }
+    sys->lpVtbl->UnlockRect(sys);
     sys->lpVtbl->Release(sys);
     rt->lpVtbl->Release(rt);
 }
