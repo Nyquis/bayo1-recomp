@@ -634,6 +634,16 @@ static unsigned vtb_n;
 static unsigned g_vt_base_iface;        /* first stub of the generic Steam interface */
 static __thread unsigned g_vtb_i;       /* index of the stub being dispatched */
 
+/* The game calls RequestCurrentStats and then waits for UserStatsReceived_t
+ * (callback 1101) before it leaves the frontend, even offline: the reference
+ * recompilation synthesises that callback in its offline mode too. Registered
+ * callbacks are guest CCallbackBase objects; Run(void*) is their vtable slot 0. */
+#define STEAM_CB_USER_STATS 1101
+static struct { u32 cb; int id; } g_steam_cb[32];
+static unsigned g_steam_cbn;
+static u32 g_stats_payload;
+static int g_stats_pending, g_stats_delivered;
+
 static u32 vtb_add(void (*fn)(XCtx *)) {
     if (vtb_n >= VTB_MAX) { fprintf(stderr, "runtime: vtable stub overflow\n"); ExitProcess(5); }
     u32 i = vtb_n++;
@@ -684,7 +694,13 @@ static u32 g_steam_appid = 460790u;
 static void vtb_appid(XCtx *c) { c->eax = g_steam_appid; steam_hit("appid", c, 0); ret_std(c, 0); }
 /* slot 0 is read as a boolean by 0x00C7FF60 (`movzx eax, al`): the shape of
  * an ownership/availability query (BIsSubscribed and friends). */
-static void vtb_one0(XCtx *c) { c->eax = 1; steam_hit("one0", c, 0); ret_std(c, 0); }
+static void vtb_one0(XCtx *c) {
+    c->eax = 1; steam_hit("one0", c, 0);
+    /* slot 0 of ISteamUserStats is RequestCurrentStats: its result arrives as
+     * UserStatsReceived_t through SteamAPI_RunCallbacks, once. */
+    if (!g_stats_delivered) g_stats_pending = 1;
+    ret_std(c, 0);
+}
 /* ISteamApps008 slot 4 is GetCurrentGameLanguage(): its result is strcmp'd
  * against "japanese" at 0x00C77D90. A NULL return made the game read address
  * zero for the comparison; answer with the language this install uses. */
@@ -3862,11 +3878,67 @@ static void imp__onexit(XCtx *c) { c->eax = arg_i(c, 0); ret_cdecl(c); }
 static void imp__atexit(XCtx *c) { c->eax = arg_i(c, 0) ? 0 : 0; ret_cdecl(c); }
 
 /* ---- steam_api: the flat C API, cdecl ---- */
-static void imp_SteamAPI_RegisterCallback(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_UnregisterCallback(XCtx *c) { ret_cdecl(c); }
+/* CCallbackBase::Run(void *pvParam) is a thiscall: push the parameter, then a
+ * return address, and dispatch with `this` in ecx. */
+static void invoke_guest_callback(XCtx *c, u32 cb_va, u32 param_va) {
+    u32 vt = cb_va ? *(u32 *)(xrc_mem + cb_va) : 0;
+    u32 run = vt ? *(u32 *)(xrc_mem + vt) : 0;
+    if (!run) return;
+    u32 saved_esp = c->esp, saved_ecx = c->ecx;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = param_va;
+    *(u32 *)(xrc_mem + (c->esp -= 4)) = 0;
+    c->ecx = cb_va;
+    xrc_dispatch(c, run);
+    c->esp = saved_esp;
+    c->ecx = saved_ecx;
+}
+static void imp_SteamAPI_RegisterCallback(XCtx *c) {
+    u32 cb = arg_i(c, 0);
+    int id = (int)arg_i(c, 1);
+    if (cb) {
+        *(u8 *)(xrc_mem + cb + 4) |= 1;          /* k_ECallbackFlagsRegistered */
+        if (g_steam_cbn < 32) {
+            g_steam_cb[g_steam_cbn].cb = cb;
+            g_steam_cb[g_steam_cbn].id = id;
+            g_steam_cbn++;
+        }
+        if (dbg()) fprintf(stderr, "runtime: SteamAPI_RegisterCallback(cb %08x, id %d)\n", cb, id);
+    }
+    ret_cdecl(c);
+}
+static void imp_SteamAPI_UnregisterCallback(XCtx *c) {
+    u32 cb = arg_i(c, 0);
+    if (cb) {
+        *(u8 *)(xrc_mem + cb + 4) &= ~1;
+        for (unsigned i = 0; i < g_steam_cbn; i++)
+            if (g_steam_cb[i].cb == cb) { g_steam_cb[i] = g_steam_cb[--g_steam_cbn]; break; }
+    }
+    ret_cdecl(c);
+}
 static void imp_SteamAPI_RegisterCallResult(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_UnregisterCallResult(XCtx *c) { ret_cdecl(c); }
-static void imp_SteamAPI_RunCallbacks(XCtx *c) { ret_cdecl(c); }
+static void imp_SteamAPI_RunCallbacks(XCtx *c) {
+    static unsigned rn;
+    if (dbg() && rn++ < 8) fprintf(stderr, "runtime: RunCallbacks #%u pending %d delivered %d cbs %u\n",
+                                     rn, g_stats_pending, g_stats_delivered, g_steam_cbn);
+    if (g_stats_pending) {
+        g_stats_pending = 0;
+        g_stats_delivered = 1;
+        if (!g_stats_payload) g_stats_payload = (u32)((u8 *)galloc(24) - xrc_mem);
+        *(u64 *)(xrc_mem + g_stats_payload + 0) = 460790ull;    /* m_nGameID */
+        *(u32 *)(xrc_mem + g_stats_payload + 8) = 1;            /* k_EResultOK */
+        *(u32 *)(xrc_mem + g_stats_payload + 12) = 0;
+        *(u64 *)(xrc_mem + g_stats_payload + 16) = g_steamid;   /* m_steamIDUser */
+        unsigned n = 0;
+        for (unsigned i = 0; i < g_steam_cbn; i++)
+            if (g_steam_cb[i].id == STEAM_CB_USER_STATS) {
+                invoke_guest_callback(c, g_steam_cb[i].cb, g_stats_payload);
+                n++;
+            }
+        if (dbg()) fprintf(stderr, "runtime: UserStatsReceived -> %u callback(s)\n", n);
+    }
+    ret_cdecl(c);
+}
 static void imp_SteamAPI_Init(XCtx *c) { c->eax = 1; ret_cdecl(c); } /* the game aborts when this fails */
 static void imp_SteamAPI_Shutdown(XCtx *c) { ret_cdecl(c); }
 static void imp_SteamAPI_GetHSteamPipe(XCtx *c) { c->eax = 1; ret_cdecl(c); }
