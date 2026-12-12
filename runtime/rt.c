@@ -1989,7 +1989,15 @@ static void dev_method(XCtx *c) {
                 if (vb) vb->lpVtbl->Release(vb);
             }
             if (dbg() && slot < DEV_SLOT_COUNT && !strcmp(dev_names[slot], "SetTexture")) {
-                static unsigned tn;
+                static unsigned tn, t0;
+                if (DARG(0) == 0 && t0 < 8) {
+                    u32 gt0 = DARG(1);
+                    D3DEntry *te0 = gt0 ? d3d_find(gt0) : 0;
+                    fprintf(stderr, "runtime: SetTexture stage 0 guest %08x host %p kind %u from %08x\n",
+                            gt0, te0 ? te0->host : 0, te0 ? te0->kind : 0,
+                            *(u32 *)(xrc_mem + c->esp));
+                    t0++;
+                }
                 if (tn++ < 12) {
                     u32 gt = DARG(1);
                     D3DEntry *te = gt ? d3d_find(gt) : 0;
@@ -2429,6 +2437,17 @@ static void imp_CoUninitialize(XCtx *c) { CoUninitialize(); g_co_init = 0; ret_s
 static void imp_CoCreateInstance(XCtx *c) {
     u32 ppv = arg_i(c, 4);
     if (ppv) *(u32 *)(xrc_mem + ppv) = 0;
+    if (dbg()) {
+        static unsigned n;
+        if (n++ < 8) {
+            const u32 *cl = (const u32 *)(xrc_mem + arg_i(c, 0));
+            const u32 *ri = (const u32 *)(xrc_mem + arg_i(c, 3));
+            fprintf(stderr, "runtime: CoCreateInstance clsid %08x-%04x-%04x-%02x%02x%02x%02x%02x%02x%02x%02x riid %08x\n",
+                    cl[0], cl[1] >> 16, cl[1] & 0xffffu,
+                    cl[2] >> 24, (cl[2] >> 16) & 0xff, (cl[2] >> 8) & 0xff, cl[2] & 0xff,
+                    cl[3] >> 24, (cl[3] >> 16) & 0xff, (cl[3] >> 8) & 0xff, cl[3] & 0xff, ri[0]);
+        }
+    }
     c->eax = 0x80004005u; /* E_FAIL: nothing is registered */
     ret_std(c, 20);
 }
@@ -3199,6 +3218,18 @@ static void imp_CreateFileA(XCtx *c) {
         }
     }
     if (h == INVALID_HANDLE_VALUE) g_last_error = (u32)GetLastError();
+    /* A load that stalls is often a file that is not there. Report every
+     * distinct failed open once, uncapped. */
+    if (h == INVALID_HANDLE_VALUE) {
+        static char seen[64][128];
+        static unsigned nseen;
+        unsigned k;
+        for (k = 0; k < nseen; k++) if (!strcmp(seen[k], path)) break;
+        if (k == nseen && nseen < 64) {
+            snprintf(seen[nseen++], sizeof seen[0], "%s", path);
+            fprintf(stderr, "runtime: open failed \"%s\" err %lu\n", path, (unsigned long)GetLastError());
+        }
+    }
     if (arg_i(c, 5) & 0x40000000u) {
         static unsigned an;
         if (an++ < 8) fprintf(stderr, "runtime: async file \"%s\" flags %08x\n", path, arg_i(c, 5));
@@ -4141,14 +4172,13 @@ static void dump_pool(void) {
  * (GPL-3.0): the scene manager and its state, the options state machine, the
  * system flag word and the save-manager busy flag. Read-only probes. */
 static void dump_state(void) {
-    u32 scene = *(u32 *)(xrc_mem + 0x00ef5a50u);
+    u32 sm_vt = *(u32 *)(xrc_mem + 0x00ef5a50u);
+    u32 sm_state = *(u32 *)(xrc_mem + 0x00ef5a70u);  /* [scene + 0x20], 3 = running */
     u32 opt = *(u32 *)(xrc_mem + 0x00f3e88cu);
     u32 sys = *(u32 *)(xrc_mem + 0x0051ade24u);
     u32 busy = *(u32 *)(xrc_mem + 0x005bb1ac8u);
-    fprintf(stderr, "runtime: state scene %08x", scene);
-    if (scene >= 0x00400000u && scene < 0x7f000000u)
-        fprintf(stderr, " scene+20 %u", *(u32 *)(xrc_mem + scene + 0x20));
-    fprintf(stderr, " options %u sys %08x savebusy %u btn %08x dir %08x\n", opt, sys, busy,
+    fprintf(stderr, "runtime: state scene vt %08x state %u options %u sys %08x savebusy %u btn %08x dir %08x\n",
+            sm_vt, sm_state, opt, sys, busy,
             *(u32 *)(xrc_mem + 0x005acbfccu), *(u32 *)(xrc_mem + 0x005acbfd4u));
 }
 
