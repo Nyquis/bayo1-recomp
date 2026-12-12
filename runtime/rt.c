@@ -1139,6 +1139,23 @@ static void query_method(XCtx *c) {
         ret_std(c, 8);
         return;
     }
+    /* Queries were forwarded whole to the host, so their wrapper slots were
+     * never recycled: the game creates one EVENT query per draw, and the table
+     * filled after a few hundred frames ("D3D object table full"). Lifetime is
+     * the wrapper's job like every other kind. */
+    if (slot == D3D_SLOT(IDirect3DQuery9Vtbl, Release)) {
+        u32 r = o->refs - 1;
+        d3d_release(o);
+        c->eax = r;
+        ret_std(c, 4);
+        return;
+    }
+    if (slot == D3D_SLOT(IDirect3DQuery9Vtbl, AddRef)) {
+        d3d_addref(o);
+        c->eax = o->refs;
+        ret_std(c, 4);
+        return;
+    }
     if (slot < QUERY_SLOT_COUNT && !query_manual[slot]) {
         void **vt = *(void ***)q;
         c->eax = forward(c, vt[slot], q, query_args[slot], query_in[slot], query_ptr[slot]);
