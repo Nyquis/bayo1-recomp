@@ -132,6 +132,12 @@ was measured rather than assumed:
   (`0x05BEA8BC`) immediately after `_beginthread` returns; on `0x00C7BB20` that
   worker can finish before that store, and the shutdown wait at `0x00C7B330`
   then waits forever for a dead thread.
+- **Critical sections are per object.** Mapping every guest
+  `EnterCriticalSection` onto one host lock deadlocked the job graph: the game
+  holds a section across a blocking wait, and the thread that had to answer
+  then could not enter an unrelated section. Each guest address now gets its
+  own recursive host section. Measured: 102 presents and 26 MB read before,
+  1773+ presents and 80 MB after.
 - **The root path fits in 64 bytes.** `WinMain` copies the game directory into
   a fixed buffer before it does anything else with files. At 63 characters the
   copy fits; at 64 it does not, and the corrupted string makes the
@@ -153,19 +159,14 @@ was measured rather than assumed:
 
 ## Known gaps
 
-- **The frame loop runs and presents, but submits no scene.** Measured over a
-  12 s windowed run: **77 `Present`, 86 `BeginScene`, 86 `EndScene`, 7
-  `DrawPrimitive`, 0 `DrawIndexedPrimitive`, 0 `DrawPrimitiveUP`**. The draws
-  that do happen are the same 2-vertex, position-only triangle strip with
-  `SetTexture(0, NULL)`, so the back buffer is entirely black (verified by
-  `XRC_DUMPFRAME` at presents 1, 20 and 50: every pixel is `000000`).
-  The main thread spends the loop dispatching five jobs to the twelve-worker
-  pool, posting three semaphores and then waiting, between the `D3DPERF`
-  markers "Reset OT Mapping", "OT Manager Update" and "OT Manager Draw". Device
-  calls are almost all `CreateQuery` (199 of the first 200). The game streams
-  10-26 MB of CPK in the first seconds and then stops reading, so the scene
-  that would be drawn is never produced: the next investigation is that stall,
-  not the device.
+- **The frame loop runs and presents, but still submits no indexed scene.** A
+  measured 35 s windowed run presents **1773** frames, ends 1773 scenes and
+  issues **7195 `DrawPrimitive`**, but still **zero `DrawIndexedPrimitive`** and
+  zero `DrawPrimitiveUP`. Every draw is the same 2-vertex, position-only
+  triangle strip with `SetTexture(0, NULL)`, so the back buffer is still all
+  zero (`XRC_DUMPFRAME` at present 800: every pixel is `000000`). CPK reads
+  stop at **79,899,364 bytes** after about 12 s while presenting continues, so
+  the next question is what stops the streamer, not the device.
 - Input is answered but not read: DirectInput reports a connected device with
   no keys, XInput reports no pad.
 - Audio is not implemented; the game tolerates the interface but emits nothing.
@@ -186,6 +187,10 @@ was measured rather than assumed:
   order: the startup story in one run.
 - `XRC_STEAM_APPID=<n>` overrides the fake `GetAppID`, so the "Steam usable"
   and "Steam skipped" boot paths can be compared without a rebuild.
+- `XRC_POOL=1` dumps every job pool each tick: both semaphores per slot with
+  live counts, each worker's last import and the call chain to its wait, the
+  stage threads above the pools, the per-thread last 16 imports, and every
+  semaphore create with its call site. This is what named the deadlocked slot.
 - `XRC_STUBINFO=1` prints the stub index of `0xFE000370` and the global stub
   base of each fake table.
 
