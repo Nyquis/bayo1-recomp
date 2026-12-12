@@ -132,6 +132,15 @@ was measured rather than assumed:
   (`0x05BEA8BC`) immediately after `_beginthread` returns; on `0x00C7BB20` that
   worker can finish before that store, and the shutdown wait at `0x00C7B330`
   then waits forever for a dead thread.
+- **The root path fits in 64 bytes.** `WinMain` copies the game directory into
+  a fixed buffer before it does anything else with files. At 63 characters the
+  copy fits; at 64 it does not, and the corrupted string makes the
+  `SetCurrentDirectoryA("<root>\\data\\")` fail, after which the game runs its
+  whole shutdown path without ever opening a CPK. Measured by renaming the same
+  copy: 63 boots, 64 does not. This also explains the "pool null-callback
+  crash": the 12 workers only ran their null callback during that premature
+  shutdown, when their owner object had never been filled. It was never a
+  startup race.
 - **Messages.** A queue belongs to the thread that owns the window, so worker
   threads pumping `PeekMessage(NULL)` do not drain the main window's queue.
   `WM_PAINT` is validated when dequeued: the window is painted by the
@@ -164,8 +173,13 @@ was measured rather than assumed:
   name), and the top device and query slots since the previous tick. It also
   names the handle of every `WaitForSingleObject(INFINITE)` and every
   `CreateSemaphore`/`ReleaseSemaphore`.
-- `XRC_DEBUG=1` prints the device slot name for the first 200 device calls and
-  the first file opens.
+- `XRC_DEBUG=1` prints the device slot name for the first 200 device calls, the
+  first file opens, every window message handed to the guest, and every fake
+  Steam method call with its guest call site. On `exit()` (and on a fatal null
+  call) it also dumps the first-call order and the last 200 imports in exact
+  order: the startup story in one run.
+- `XRC_STEAM_APPID=<n>` overrides the fake `GetAppID`, so the "Steam usable"
+  and "Steam skipped" boot paths can be compared without a rebuild.
 - `XRC_STUBINFO=1` prints the stub index of `0xFE000370` and the global stub
   base of each fake table.
 
@@ -201,14 +215,22 @@ work/llvm-mingw/llvm-mingw-20261202-ucrt-x86_64/bin/clang.exe \
   -I work/xrc/include -I runtime -include work/gen/xrc_protos.h -lwinmm
 ```
 
-Run it **from the install directory**, with the install's exe as the argument.
-The game resolves `data/` from its own module path, so the working directory
-must be the install or the CPK is never found:
+Run it from `work/g`, the working copy of the install. **The root path must be
+at most 63 characters.** The game copies its root into a 64-byte buffer early in
+`WinMain`; one character more corrupts the string, `<root>\data\` cannot be
+entered, and the game shuts down before it opens a CPK. That is why the copy is
+called `g`: at this repository location `work/g` is exactly 63 characters,
+`work/game` was 66 and never reached Direct3D. The Steam install
+(`...\common\Bayonetta`, 53) was always under the limit, which made the failure
+look specific to the copy.
 
 ```shell
-cd "<Steam library>/steamapps/common/Bayonetta"
-XRC_D3D9_PATH="<repo>/work/dxvk/3.2.1/x64/d3d9.dll" <repo>/work/BayonettaRecomp.exe Bayonetta.exe
+cd work/g
+XRC_D3D9_PATH="<repo>/work/dxvk/3.2.1/x64/d3d9.dll" ../BayonettaRecomp.exe Bayonetta.exe
 ```
+
+The argument may stay relative: the runtime resolves it before the guest asks
+for its module path. Keep the working directory at the game root.
 
 `XRC_D3D9_PATH` selects the DXVK build; without it the runtime looks for
 `dxvk/x64/d3d9.dll` beside the executable. `XRC_WATCH=1` adds the progress
