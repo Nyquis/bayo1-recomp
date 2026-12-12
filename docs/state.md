@@ -185,10 +185,21 @@ indexed draw, or a non-black frame.
 | Synthetic input (`XRC_INPUT_TAP`, Enter/Space/Z/A) | no change; UI words stay 0 |
 | Steam `UserStatsReceived_t` (offline synthesis, matches the reference) | callback delivered once; no change |
 | Intro movie (`syukyaku_A.sfd` missing from this install) | with a stand-in, opens and reads 2.4 MB, then stops; frame still black |
+| Colour textures (stage 0) | **never bound** — every `SetTexture` in the run is a vertex-texture sampler (256/257) |
+| Failed file opens | only the fresh-save probes and the missing movie |
+| COM | one `CoCreateInstance`, for the WASAPI enumerator, then audio is abandoned |
 
-The remaining untested hypotheses are the save-state gate and either the
-frontend state machine itself or render-to-target correctness. Both are where
-the reference recompilation is far ahead, which is why the gate exists.
+The scene-manager state (`[0xef5a50 + 0x20]`) reads **1 and never advances to
+3 (running)**; `0xef5a50` is the object itself, not a pointer to it. Together
+with zero stage-0 binds and zero indexed draws, this says the game never enters
+its real render path — it is still in the boot sequence before the first scene,
+not drawing and failing.
+
+The remaining hypothesis is that the boot sequence waits on the movie/audio
+clock: the intro movie reader stops after 2.4 MB, and the only COM object the
+game asks for is the WASAPI endpoint enumerator. The reference implements both
+(a real movie path and an audio backend) and skips the movies by default, so
+this is the one place where its behaviour still differs in a way that matters.
 
 ## Reference recompilation (Scarborough, GPL-3.0)
 
