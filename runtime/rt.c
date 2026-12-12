@@ -2189,6 +2189,14 @@ static const unsigned char di8_args[11] = {2,0,0,3,4,1,2,2,3,5,5};
 static u32 g_vt_di8dev;
 static unsigned g_vt_base_di8dev;
 
+/* XRC_INPUT_TAP=<ms>: toggle a few confirm keys at that period. 0 disables. */
+static int tap_on(void) {
+    static int ms = -1;
+    if (ms < 0) { const char *e = getenv("XRC_INPUT_TAP"); ms = e ? atoi(e) : 0; }
+    if (ms <= 0) return 0;
+    return ((GetTickCount() / (DWORD)ms) & 1u) != 0;
+}
+
 static void di8dev_method(XCtx *c) {
     unsigned slot = g_vtb_i - g_vt_base_di8dev;
     u32 self = arg_i(c, 0);
@@ -2199,6 +2207,13 @@ static void di8dev_method(XCtx *c) {
     case 7: case 8: c->eax = 0; ret_std(c, 4); return;
     case 9: { u32 cb = arg_i(c, 1), p = arg_i(c, 2);
               if (p) memset(xrc_mem + p, 0, cb > 0x100 ? 0x100 : cb);
+              /* XRC_INPUT_TAP=<ms>: the runtime has no keyboard yet, so a
+               * frontend that waits for a button never advances. Toggle
+               * Enter/Space/Z/A at that period to give it edges. */
+              if (p && cb >= 0x100 && tap_on()) {
+                  static const unsigned char dik[] = { 0x1c, 0x39, 0x2c, 0x1e };
+                  for (unsigned k = 0; k < sizeof dik; k++) xrc_mem[p + dik[k]] = 0x80u;
+              }
               c->eax = 0; ret_std(c, 12); return; }
     case 11: c->eax = 0; ret_std(c, 8); return;
     case 13: c->eax = 0; ret_std(c, 12); return;
@@ -4133,7 +4148,8 @@ static void dump_state(void) {
     fprintf(stderr, "runtime: state scene %08x", scene);
     if (scene >= 0x00400000u && scene < 0x7f000000u)
         fprintf(stderr, " scene+20 %u", *(u32 *)(xrc_mem + scene + 0x20));
-    fprintf(stderr, " options %u sys %08x savebusy %u\n", opt, sys, busy);
+    fprintf(stderr, " options %u sys %08x savebusy %u btn %08x dir %08x\n", opt, sys, busy,
+            *(u32 *)(xrc_mem + 0x005acbfccu), *(u32 *)(xrc_mem + 0x005acbfd4u));
 }
 
 /* ---- progress watchdog (XRC_WATCH=1) ----
